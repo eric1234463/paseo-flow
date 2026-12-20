@@ -336,6 +336,17 @@ def _paseo_flow_labels(labels):
     return out
 
 
+def _cancelled_ids(frame):
+    if not isinstance(frame, dict):
+        raise Blocked("invalid routing state")
+    if "cancelled" not in frame:
+        return set()
+    raw = frame["cancelled"]
+    if not isinstance(raw, list) or any(not isinstance(item, str) or not item.strip() for item in raw):
+        raise Blocked("invalid routing state")
+    return set(raw)
+
+
 def subtask_prefix(workspace, parent_task, caller):
     tag = digest(workspace, parent_task, caller)[:12]
     return f"{parent_task}/sub/{tag}/"
@@ -909,7 +920,7 @@ class Router:
         self._delegated = None
         return None, None
 
-    def warm(self, args, scope, names, caller=None, agents=None):
+    def warm(self, args, scope, names, caller=None, agents=None, excluded=()):
         candidates = []
         if agents is None:
             agents = self.agents(args.workspace)
@@ -918,6 +929,8 @@ class Router:
             if caller and agent.get("agentId") == caller:
                 if self._delegated is None and _paseo_flow_labels(labels):
                     raise Blocked("a dispatch-managed leaf cannot delegate")
+                continue
+            if agent.get("agentId") in excluded:
                 continue
             status = str(agent.get("status") or "").lower()
             if agent.get("archivedAt") or status not in LIVE or labels.get(SCOPE) != scope:
@@ -1050,6 +1063,14 @@ class Router:
                 or ("agent" in pending and pending["agent"] != pending_agent)
             ):
                 raise Blocked("no matching pending subscription to cancel")
+            if pending_choice["action"] == "create":
+                frames = task.setdefault("frames", {})
+                if not isinstance(frames, dict):
+                    raise Blocked("invalid routing state")
+                frame = frames.setdefault(scope, {})
+                cancelled = _cancelled_ids(frame)
+                cancelled.add(pending_agent)
+                frame["cancelled"] = sorted(cancelled)
             del task["pending"]
             self.persist()
             return {"action": "cancelled", "agent": pending_agent, "sent": False}
@@ -1057,6 +1078,7 @@ class Router:
             frame = task.get("frames", {}).get(scope, {})
         else:
             frame = task.setdefault("frames", {}).setdefault(scope, {})
+        cancelled = _cancelled_ids(frame)
         profiles = self.session_state.get("profiles", {}).get("snapshot", {}).get("profiles", ())
         names = routes_for(args.role, profiles, explicit)
         retired = set(frame.get("retired", ()))
@@ -1068,6 +1090,8 @@ class Router:
         receipts = frame.get("completed", {})
 
         def deliver(choice, retired, expected=None):
+            if choice["agent"] in cancelled:
+                raise Blocked("target agent was cancelled; reconcile in Paseo before retrying")
             creating = choice["action"] == "create"
             labels = {SCOPE: scope, PROFILE: choice["profile"]}
             if creating:
@@ -1309,6 +1333,8 @@ class Router:
                     raise Blocked("inconsistent Paseo dispatch receipt")
                 if matches:
                     agent_id = matches[0]["agentId"]
+                    if agent_id in cancelled:
+                        raise Blocked("target agent was cancelled; reconcile in Paseo before retrying")
                     self.verify_child_parent(agent_id, caller, args.workspace)
                     choice = {**pending["choice"], "agent": agent_id}
                     self.complete(
@@ -1354,7 +1380,14 @@ class Router:
         if explicit is None and not args.quota_failed:
             warm_names.update(receipt["profile"] for receipt in receipts.values())
         resident = (
-            self.warm(args, scope, warm_names - warm_retired, caller=caller, agents=verified_agents)
+            self.warm(
+                args,
+                scope,
+                warm_names - warm_retired,
+                caller=caller,
+                agents=verified_agents,
+                excluded=cancelled,
+            )
             if known_failure
             else None
         )
@@ -1426,7 +1459,11 @@ class Router:
         if pending and pending["choice"] != choice:
             raise Blocked("pending dispatch target or profile changed; reconcile in Paseo")
         if not pending:
-            attempt = request
+            attempt = (
+                digest(request, "cancelled", sorted(cancelled))
+                if cancelled
+                else request
+            )
         if resident:
             return deliver(choice, retired, expected=(resident.get("provider"), resident.get("model")))
 
@@ -1458,6 +1495,10 @@ class Router:
                 raise RuntimeError("missing create acknowledgement")
             task["pending"]["agent"] = agent
             self.persist()
+            if agent in cancelled:
+                raise Blocked(
+                    "created agent matches a cancelled child; reconcile in Paseo before retrying"
+                )
             if result.get("workspaceId", args.workspace) != args.workspace:
                 raise RuntimeError("missing create acknowledgement")
             if "parentAgentId" in result and result["parentAgentId"] != caller:

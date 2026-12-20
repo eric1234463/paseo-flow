@@ -896,7 +896,7 @@ class RoutingTests(unittest.TestCase):
         self.assertIn(rev2, self.state["workers"])
         self.assertIn(rev2, self.state["dispatchRecords"])
 
-        # Cancelling an unsent implementer subscribe must not grant delegation authority.
+        # Cancelling an unsent created implementer excludes it from reuse and grants no authority.
         self.prompt.write_text("Impl brief", encoding="utf-8")
         impl_uuid = "40000000-0000-4000-8000-000000000001"
         orig_override = self.paseo.create_override
@@ -913,6 +913,7 @@ class RoutingTests(unittest.TestCase):
         finally:
             self.paseo.create_override = orig_override
         self.assertEqual(impl, impl_uuid)
+        first_impl_key = self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST]
         self.assertEqual(
             self.route(
                 "implementer",
@@ -927,15 +928,147 @@ class RoutingTests(unittest.TestCase):
         self.assertNotIn(impl, self.state.get("dispatchRecords", {}))
         self.assertNotIn(impl, self.state.get("workers", ()))
         self.prompt.write_text("Subsequent impl brief", encoding="utf-8")
-        reuse_preview = self.route("implementer", "--dry-run", task="t-impl")
-        self.assertEqual((reuse_preview["action"], reuse_preview["agent"]), ("reuse", impl))
-        self.assertTrue(reuse_preview["turnGuard"].startswith(router.LEAF))
+        next_preview = self.route("implementer", "--dry-run", task="t-impl")
+        self.assertEqual(next_preview["action"], "create")
+        self.assertNotEqual(next_preview.get("agent"), impl)
+        created_impl = self.route("implementer", task="t-impl")
+        self.assertEqual(created_impl["action"], "create")
+        self.assertNotEqual(created_impl["agent"], impl)
+        self.assertNotEqual(
+            self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST],
+            first_impl_key,
+        )
         with self.assertRaisesRegex(router.Blocked, "leaf cannot delegate"):
             self.route(
                 "reader",
                 session=impl,
                 task=f"{router.subtask_prefix('ws', 't-impl', impl)}r1",
             )
+
+    def test_cancel_subscription_live_create_excludes_and_rotates_attempt(self):
+        # Idempotency-key-honoring daemon wrapper: same key returns same child.
+        by_key = {}
+        orig_call = self.paseo.__call__
+
+        def idempotent_paseo(tool, **args):
+            if tool == "create_agent":
+                key = args["labels"][router.REQUEST]
+                if key in by_key:
+                    return {"agentId": by_key[key]}
+                res = orig_call(tool, **args)
+                by_key[key] = res["agentId"]
+                return res
+            return orig_call(tool, **args)
+
+        # Live reviewer initial retry on the same frame creates a fresh child with rotated key.
+        with patch.object(self.paseo, "__call__", side_effect=idempotent_paseo):
+            rev1 = self.review("--await-notify", task="t-live-rev")["agent"]
+            key1 = self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST]
+            self.assertEqual(self.paseo.agents[rev1]["status"], "idle")
+            cancelled = self.route(
+                "diff-review-agent",
+                "--frame",
+                "branch:frame-1",
+                "--cancel-subscription",
+                rev1,
+                command="recover",
+                session=self.caller,
+                task="t-live-rev",
+            )
+            self.assertEqual(cancelled, {"action": "cancelled", "agent": rev1, "sent": False})
+            self.assertEqual(self.review("--dry-run", task="t-live-rev")["action"], "create")
+            retried = self.review(task="t-live-rev")
+            rev2 = retried["agent"]
+            key2 = self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST]
+            self.assertEqual(retried["action"], "create")
+            self.assertNotEqual(rev2, rev1)
+            self.assertNotEqual(key2, key1)
+            self.assertEqual(self.review(task="t-live-rev")["action"], "already-sent")
+            self.assertEqual(self.review(task="t-live-rev")["agent"], rev2)
+            self.assertNotIn(rev1, [s["agentId"] for s in self.paseo.steps("send_agent_prompt")])
+
+        # Live reviewer delta after cancelled initial create requires full prompt and creates fresh child.
+        with patch.object(self.paseo, "__call__", side_effect=idempotent_paseo):
+            d1 = self.review("--await-notify", task="t-live-delta")["agent"]
+            self.assertEqual(
+                self.route(
+                    "diff-review-agent",
+                    "--frame",
+                    "branch:frame-1",
+                    "--cancel-subscription",
+                    d1,
+                    command="recover",
+                    session=self.caller,
+                    task="t-live-delta",
+                ),
+                {"action": "cancelled", "agent": d1, "sent": False},
+            )
+            self.prompt.write_text("Changed lines only", encoding="utf-8")
+            with self.assertRaisesRegex(router.Blocked, "--full-prompt-file"):
+                self.review("--delta", "1", task="t-live-delta")
+            fresh = self.review(
+                "--delta", "1", "--full-prompt-file", str(self.full), task="t-live-delta"
+            )
+            self.assertEqual(fresh["action"], "create")
+            self.assertNotEqual(fresh["agent"], d1)
+            sent_prompt = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+            self.assertIn("Full review scope", sent_prompt)
+            self.assertNotIn("Changed lines only", sent_prompt)
+
+        # Cancelled live reader create rotates key; cancelled later reuse preserves normal warm reuse.
+        self.prompt.write_text("Original private brief", encoding="utf-8")
+        with patch.object(self.paseo, "__call__", side_effect=idempotent_paseo):
+            r1 = self.route("reader", "--await-notify", task="t-live-helper")["agent"]
+            r1_key = self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST]
+            self.route(
+                "reader",
+                "--cancel-subscription",
+                r1,
+                command="recover",
+                session=self.caller,
+                task="t-live-helper",
+            )
+            r2 = self.route("reader", task="t-live-helper")["agent"]
+            r2_key = self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST]
+            self.assertNotEqual(r2, r1)
+            self.assertNotEqual(r2_key, r1_key)
+            self.prompt.write_text("Warm follow-up awaiting notify", encoding="utf-8")
+            sub = self.route("reader", "--await-notify", task="t-live-helper")
+            self.assertEqual((sub["action"], sub["agent"]), ("subscribe", r2))
+            self.route(
+                "reader",
+                "--cancel-subscription",
+                r2,
+                command="recover",
+                session=self.caller,
+                task="t-live-helper",
+            )
+            self.prompt.write_text("Warm follow-up after cancelled reuse", encoding="utf-8")
+            reused = self.route("reader", task="t-live-helper")
+            self.assertEqual((reused["action"], reused["agent"]), ("reuse", r2))
+            self.assertIn(r2, self.state["workers"])
+            self.assertIn(r2, self.state["dispatchRecords"])
+            self.assertNotIn(r1, self.state["workers"])
+
+        # Buggy daemon returning an excluded cancelled child ID fails closed with zero sends.
+        self.prompt.write_text("Original private brief", encoding="utf-8")
+        b1 = self.route("reader", "--await-notify", task="t-buggy-daemon")["agent"]
+        self.route(
+            "reader",
+            "--cancel-subscription",
+            b1,
+            command="recover",
+            session=self.caller,
+            task="t-buggy-daemon",
+        )
+        sends_before = len(self.paseo.steps("send_agent_prompt"))
+        self.paseo.create_override = lambda aid, args: {"agentId": b1}
+        try:
+            with self.assertRaisesRegex(router.Blocked, "cancelled child"):
+                self.route("reader", task="t-buggy-daemon")
+        finally:
+            self.paseo.create_override = None
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), sends_before)
 
 
 class CrossPaseo(Paseo):
@@ -1712,7 +1845,8 @@ class CrossWorkspaceReviewerTests(unittest.TestCase):
             self.assertEqual(sub_code, 0, sub_out)
             self.assertEqual(sub_out["action"], "subscribe")
             child = sub_out["agent"]
-            self.paseo.agents[child]["status"] = "closed"
+            first_key = self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST]
+            self.assertEqual(self.paseo.agents[child]["status"], "idle")
 
             cancel_args = cli.parser().parse_args(
                 [
@@ -1738,11 +1872,13 @@ class CrossWorkspaceReviewerTests(unittest.TestCase):
             journal = json.loads(
                 (cache / "routing" / f"{router.digest(None, None)}.json").read_text(encoding="utf-8")
             )
-            self.assertNotIn("pending", journal["tasks"][router.digest("parent-ws", sub_task)])
+            task_entry = journal["tasks"][router.digest("parent-ws", sub_task)]
+            self.assertNotIn("pending", task_entry)
+            self.assertEqual(next(iter(task_entry["frames"].values()))["cancelled"], [child])
             self.assertNotIn(child, journal["workers"])
             self.assertNotIn(child, journal["dispatchRecords"])
 
-            self.prompt.write_text("New nested lookup after cancel", encoding="utf-8")
+            # Even with the cancelled child still live and identical brief, a new child is created with a rotated key.
             next_args = cli.parser().parse_args(
                 [
                     "dispatch",
@@ -1761,6 +1897,10 @@ class CrossWorkspaceReviewerTests(unittest.TestCase):
             self.assertEqual(next_code, 0, next_out)
             self.assertEqual(next_out["action"], "create")
             self.assertNotEqual(next_out["agent"], child)
+            self.assertNotEqual(
+                self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST],
+                first_key,
+            )
 
 
 if __name__ == "__main__":

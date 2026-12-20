@@ -3,6 +3,7 @@
 A local CLI for delegating work from one [Paseo](https://paseo.sh) agent to another. Give a task a stable key, choose a role, and let Paseo Flow find an eligible profile, verify the parent and deliver the brief. Follow-up requests can reuse the same worker.
 
 **Experimental · macOS · Paseo Desktop 0.22.0 · Python 3.11+**
+
 An independent project. Requires a local Paseo daemon and the CLI shipped with the desktop app.
 
 ```text
@@ -149,10 +150,12 @@ paseo-flow recover reader --workspace "$PASEO_WORKSPACE_ID" \
   --cancel-subscription "$CHILD_ID"
 ```
 
-Cancellation removes only the local unsent checkpoint. It does not archive
-the child, unsubscribe an existing listener or deliver a message. It cannot
-clear an uncertain create or send. After cancellation, preview a new brief
-before proceeding.
+Cancellation clears the local unsent checkpoint. A newly created child
+that never received its brief is excluded from future reuse in that frame.
+If you cancel a follow-up, the worker that received the earlier brief
+remains eligible. Cancellation does not archive the child, unsubscribe a
+listener or deliver a message. It cannot clear an uncertain create or send.
+Preview the next request before proceeding.
 
 ## Local data and compatibility
 
