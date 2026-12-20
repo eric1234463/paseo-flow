@@ -5,21 +5,39 @@ const {createHostClient} = require(path.join(root, "client/dist/node/index.js"))
 const {readDaemonInstance} = require(path.join(root, "server/dist/server/server/daemon-instance.js"));
 const {isUnixOwnerEndpoint} = require(path.join(root, "server/dist/server/server/owner-ipc.js"));
 
-async function main({home, serverId, request}) {
+async function main({home, serverId, request, clientIdPrefix}) {
   const daemon = await readDaemonInstance(home);
   if (!serverId || daemon?.serverId !== serverId || daemon.uid !== process.getuid() ||
       !daemon.ownerEndpoint || !isUnixOwnerEndpoint(home, daemon.ownerEndpoint)) {
     throw new Error("Local Paseo owner endpoint unavailable");
   }
   const host = daemon.ownerEndpoint;
+  const prefix = typeof clientIdPrefix === "string" && /^[a-z0-9-]+$/.test(clientIdPrefix)
+    ? clientIdPrefix
+    : "paseo-flow-";
   const client = createHostClient(host, {
-    clientId: "paseo-flow-" + require("node:crypto").randomUUID(),
+    clientId: prefix + require("node:crypto").randomUUID(),
     clientType: "cli",
     connectTimeoutMs: 10000,
     reconnect: {enabled: false},
   });
   try {
     await client.connect();
+    if (request?.resumeCheck) {
+      const {agentId, caller, workspace, labels} = request.resumeCheck;
+      const a = (await client.fetchAgent(agentId)).agent;
+      const handle = a?.persistence;
+      // A closed record without persistence can start a blank provider session.
+      // Never export a session handle, prompt or provider metadata.
+      return a?.id === agentId && a.workspaceId === workspace && a.status === "closed" &&
+        !a.archivedAt && !a.activeTurn && a.waitingOn === 0 && a.pendingPermissions?.length === 0 &&
+        (!a.requiresAttention || a.attentionReason === "finished") &&
+        a.labels?.["paseo.parent-agent-id"] === caller &&
+        a.labels?.["paseo.parent-server-id"] === serverId &&
+        Object.entries(labels).every(([key, value]) => a.labels[key] === value) &&
+        handle?.provider === a.provider && typeof handle.sessionId === "string" &&
+        handle.sessionId.trim().length > 0 && Boolean(handle.nativeHandle);
+    }
     if (request?.syncModel) {
       const {agentId, caller, workspace, labels, model, thinking, previous} = request.syncModel;
       const idle = async expected => {

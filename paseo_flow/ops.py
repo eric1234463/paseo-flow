@@ -80,18 +80,31 @@ def attach(agent, seconds):
     )
 
 
-def syncable(role, name):
+def syncable(role, name, *, policy=None):
+    if policy is not None and policy.syncable_fn is not None:
+        return policy.syncable_fn(role, name)
     return role in READER_ROLES and name in ("Reader", "Fallback Reader")
 
 
-def run(router, args):
+def run(router, args, *, policy=None, extra_command_handler=None, doctor_extension=None):
+    from .router import Policy
+
+    if policy is None:
+        raw_policy = getattr(router, "policy", None)
+        policy = raw_policy if isinstance(raw_policy, Policy) else None
+    scope_label = policy.scope_label if policy is not None else SCOPE
+    profile_label = policy.profile_label if policy is not None else PROFILE
     caller, agents = router.resolve_caller(args)
     if (
         not caller
         or caller in router.state.get("workers", ())
-        or any(a["agentId"] == caller and SCOPE in a.get("labels", {}) for a in agents)
+        or any(a["agentId"] == caller and scope_label in a.get("labels", {}) for a in agents)
     ):
         raise Blocked("verified coordinator required")
+    if extra_command_handler is not None:
+        handled = extra_command_handler(args)
+        if handled is not None:
+            return handled
     if args.command == "attach":
         if not UUID_RE.fullmatch(args.agent):
             raise Blocked("full child UUID required")
@@ -99,15 +112,22 @@ def run(router, args):
         return attach(args.agent, args.seconds)
     profiles = {p["name"]: p for p in router.call("profile_settings")}
     edges = set(router.call("subscriptions", caller=caller))
+    ext = (
+        doctor_extension
+        if doctor_extension is not None
+        else (policy.resident_doctor if policy is not None else None)
+    )
+    ext_state = ext.prepare(args, caller) if ext is not None else None
     children = []
     pending = []
     owned = set()
     active = set()
+    closed_residents = set()
     stale = []
     mismatches = []
     for a in agents:
         labels = a.get("labels", {})
-        if SCOPE not in labels or labels.get("paseo.parent-agent-id", caller) != caller:
+        if scope_label not in labels or labels.get("paseo.parent-agent-id", caller) != caller:
             continue
         aid = a["agentId"]
         info = router.call("get_agent_status", agentId=aid)
@@ -117,12 +137,16 @@ def run(router, args):
                 mismatches.append(aid)
             continue
         owned.add(aid)
+        if ext is not None and ext.observe(ext_state, aid, a, labels, info, snap, edges):
+            if info["status"] == "closed":
+                closed_residents.add(aid)
+                continue
         if snap.get("archived") or info["status"] == "closed":
             if aid in edges:
                 stale.append(aid)
             continue
         active.add(aid)
-        name = labels.get(PROFILE)
+        name = labels.get(profile_label)
         p = profiles.get(name)
         drift = not p or any(
             p.get(k) != snap.get(k) for k in ("provider", "model", "thinkingOptionId") if p.get(k)
@@ -151,10 +175,10 @@ def run(router, args):
         action = "manual-reconciliation"
         if stage == "create" and rec.get("owner") == caller and rec.get("workspace") == args.workspace:
             action = "check-empty-child"
-        if stage == "subscribe" and aid in active:
+        if stage == "subscribe" and (aid in active or aid in closed_residents):
             action = "resume-original" if aid in edges else "subscribe-then-resume"
         pending.append(dict(agent=aid, stage=stage, action=action))
-    return dict(
+    result = dict(
         children=children,
         pending=pending,
         subscriptionCount=len(edges),
@@ -162,12 +186,22 @@ def run(router, args):
         parentMismatches=mismatches,
         unverifiedOutsideScope=len(edges - owned),
     )
+    if ext is not None:
+        result.update(ext.finalize(ext_state))
+    return result
 
 
-def sync(router, args, caller, aid, labels, snap):
-    """Change only a verified idle Pi reader at a new delivery boundary."""
-    name = labels[PROFILE]
-    if not syncable(args.role, name) or snap.get("provider") != "pi":
+def sync(router, args, caller, aid, labels, snap, *, policy=None, syncable_fn=None):
+    """Change only a verified idle Pi resident at a new delivery boundary."""
+    from .router import Policy
+
+    if policy is None:
+        raw_policy = getattr(router, "policy", None)
+        policy = raw_policy if isinstance(raw_policy, Policy) else None
+    profile_label = policy.profile_label if policy is not None else PROFILE
+    check_syncable = syncable_fn or (lambda r, n: syncable(r, n, policy=policy))
+    name = labels[profile_label]
+    if not check_syncable(args.role, name) or snap.get("provider") != "pi":
         return
     targets = [p for p in router.call("profile_settings") if p["name"] == name]
     if len(targets) != 1 or targets[0]["provider"] != "pi":
@@ -182,7 +216,11 @@ def sync(router, args, caller, aid, labels, snap):
     # Revalidate eligibility with fresh usage before changing an existing child.
     fresh = router.refresh()["snapshot"]
     eligible = next(
-        (p for status, p in selection(fresh, [name], router.now) if status == "selected"),
+        (
+            p
+            for status, p in selection(fresh, [name], router.now, policy=policy)
+            if status == "selected"
+        ),
         None,
     )
     if not eligible or any(

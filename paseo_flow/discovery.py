@@ -5,14 +5,14 @@ import re
 NOTE_PREFIX = "paseo-flow:"
 
 
-def parse_notes(profile):
+def parse_notes(profile, prefix=NOTE_PREFIX):
     notes = profile.get("notes") or ""
     if not isinstance(notes, str):
         return None
     lines = [
-        line.strip()[len(NOTE_PREFIX):].split()
+        line.strip()[len(prefix):].split()
         for line in notes.splitlines()
-        if line.strip().startswith(NOTE_PREFIX)
+        if line.strip().startswith(prefix)
     ]
     if not lines:
         return {}
@@ -33,10 +33,10 @@ def parse_notes(profile):
     return fields
 
 
-def sources_for(profile, bindings, live_sources):
+def sources_for(profile, bindings, live_sources, note_prefix=NOTE_PREFIX):
     """Reject malformed directives. Notes may only add checks to a known source."""
     provider, model = profile["provider"], profile["model"]
-    fields = parse_notes(profile)
+    fields = parse_notes(profile, prefix=note_prefix)
     if fields is None:
         return None
     hint = fields.get("usage", "")

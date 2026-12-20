@@ -1,5 +1,6 @@
 """Local Paseo CLI transport. Keep prompt bodies and daemon output off stdout."""
 
+from dataclasses import dataclass
 import datetime
 import json
 import os
@@ -10,18 +11,36 @@ import sqlite3
 import subprocess
 import tempfile
 
-from .discovery import sources_for
+from .discovery import NOTE_PREFIX, sources_for
 from .router import REQUEST, UUID_RE, config_dir
 
 HERE = Path(__file__).resolve().parent
 
 
-def _load_usage_sources():
-    path = config_dir() / "usage-sources.json"
+@dataclass(frozen=True)
+class TransportConfig:
+    note_prefix: str = NOTE_PREFIX
+    request_label: str = REQUEST
+    client_id_prefix: str = "paseo-flow-"
+    bindings_path: object = None
+    missing_bindings_default: bool = True
+    resume_check_op: str | None = None
+    cli_fn: object = None
+    client_fn: object = None
+
+
+DEFAULT_TRANSPORT = TransportConfig()
+
+
+def _load_usage_sources(config=None):
+    cfg = config or DEFAULT_TRANSPORT
+    path = cfg.bindings_path() if cfg.bindings_path is not None else config_dir() / "usage-sources.json"
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {}
+        if cfg.missing_bindings_default:
+            return {}
+        raise
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise RuntimeError("Invalid usage-sources.json")
@@ -48,7 +67,7 @@ def _cli(*args):
     return _run(["paseo", *args, "--json"])
 
 
-def _client(status, request=None):
+def _client(status, request=None, *, client_id_prefix="paseo-flow-"):
     # The native run command cannot carry systemPrompt or provider features.
     binary = shutil.which("paseo")
     if not binary:
@@ -61,6 +80,9 @@ def _client(status, request=None):
     packages = resources / "app.asar/node_modules/@getpaseo"
     if not helper.is_file() or not status.get("localDaemon"):
         raise RuntimeError("Local Paseo Desktop client unavailable")
+    payload = dict(serverId=status["serverId"], home=status["home"], request=request)
+    if client_id_prefix != "paseo-flow-":
+        payload["clientIdPrefix"] = client_id_prefix
     return _run(
         [
             "env",
@@ -69,7 +91,7 @@ def _client(status, request=None):
             str(HERE / "paseo_client.cjs"),
             str(packages),
         ],
-        json.dumps(dict(serverId=status["serverId"], home=status["home"], request=request)),
+        json.dumps(payload),
     )
 
 
@@ -82,14 +104,15 @@ def _stale(entry):
         return True
 
 
-def _profiles(status, profiles, reports):
-    bindings = _load_usage_sources()
+def _profiles(status, profiles, reports, *, config=None):
+    cfg = config or DEFAULT_TRANSPORT
+    bindings = _load_usage_sources(cfg)
     providers = {p["provider"] for p in status["providers"] if p["available"]}
     live_sources = {entry["sourceId"] for entry in reports}
     usage = {}
     for profile in profiles:
         provider = profile["provider"]
-        sources = sources_for(profile, bindings, live_sources)
+        sources = sources_for(profile, bindings, live_sources, note_prefix=cfg.note_prefix)
         profile["available"] = provider in providers and sources is not None
         if sources is None:
             profile["blockedReason"] = "unconfigured usage source"
@@ -126,8 +149,9 @@ def _profiles(status, profiles, reports):
     )
 
 
-def _workspaces(*, include_background=False):
-    rows = _cli("workspace", "ls", *(["--background"] if include_background else ()))
+def _workspaces(*, include_background=False, cli_fn=None):
+    run_cli = cli_fn or _cli
+    rows = run_cli("workspace", "ls", *(["--background"] if include_background else ()))
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise RuntimeError("Malformed workspace inventory")
     return {
@@ -138,8 +162,8 @@ def _workspaces(*, include_background=False):
     }
 
 
-def _workspace_cwd(workspace):
-    matches = [w for w in _workspaces()["workspaces"] if w.get("workspaceId") == workspace]
+def _workspace_cwd(workspace, *, cli_fn=None):
+    matches = [w for w in _workspaces(cli_fn=cli_fn)["workspaces"] if w.get("workspaceId") == workspace]
     if (
         len(matches) != 1
         or matches[0].get("archivedAt")
@@ -153,9 +177,10 @@ def _workspace_cwd(workspace):
     return cwd
 
 
-def _agents(workspace):
+def _agents(workspace, *, cli_fn=None):
+    run_cli = cli_fn or _cli
     agents = []
-    for row in _cli("ls", "--global", "--background"):
+    for row in run_cli("ls", "--global", "--background"):
         if workspace and row["workspaceId"] != workspace:
             continue
         agents.append(
@@ -175,20 +200,30 @@ def _agents(workspace):
     return {"agents": agents}
 
 
-def call(name, **args):
+def call(name, *, config=None, **args):
     try:
-        return _call(name, **args)
+        return _call(name, config=config, **args)
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, OSError):
         raise RuntimeError("Malformed Paseo configuration or response") from None
 
 
-def _call(name, **args):
+def _call(name, *, config=None, **args):
+    cfg = config or DEFAULT_TRANSPORT
+    run_cli = cfg.cli_fn or _cli
+
+    def run_client(status, request=None):
+        if cfg.client_fn is not None:
+            return cfg.client_fn(status, request)
+        return _client(status, request, client_id_prefix=cfg.client_id_prefix)
+
+    if cfg.resume_check_op and name == cfg.resume_check_op:
+        return run_client(run_cli("status"), {"resumeCheck": args})
     if name == "sync_model":
-        return _client(_cli("status"), {"syncModel": args})
+        return run_client(run_cli("status"), {"syncModel": args})
     if name == "profile_settings":
-        return _client(_cli("status"))["profiles"]
+        return run_client(run_cli("status"))["profiles"]
     if name in ("subscriptions", "is_subscribed"):
-        status = _cli("status")
+        status = run_cli("status")
         if not status.get("localDaemon") or not status.get("serverId"):
             raise RuntimeError("Subscription verification requires a local daemon")
         # No CLI subscription listing in 0.22. Read only the exact local edge.
@@ -222,18 +257,18 @@ def _call(name, **args):
                 "Cannot verify durable subscription. Check local Paseo >=0.22"
             ) from None
     if name == "list_profiles":
-        status = _cli("status")
+        status = run_cli("status")
         try:
-            reports = _cli("usage", "--refresh")
+            reports = run_cli("usage", "--refresh")
         except RuntimeError:
-            reports = [dict(row, stale=True) for row in _cli("usage")]
-        return _profiles(status, _client(status)["profiles"], reports)
+            reports = [dict(row, stale=True) for row in run_cli("usage")]
+        return _profiles(status, run_client(status)["profiles"], reports, config=cfg)
     if name == "list_workspaces":
-        return _workspaces(include_background=bool(args.get("includeBackground")))
+        return _workspaces(include_background=bool(args.get("includeBackground")), cli_fn=run_cli)
     if name == "list_agents":
-        return _agents(args.get("workspaceId"))
+        return _agents(args.get("workspaceId"), cli_fn=run_cli)
     if name == "get_agent_status":
-        row = _cli("inspect", args["agentId"])
+        row = run_cli("inspect", args["agentId"])
         return dict(
             status=row["Status"],
             snapshot=dict(
@@ -263,7 +298,7 @@ def _call(name, **args):
         elif not isinstance(caller, str) or not UUID_RE.fullmatch(caller):
             raise ValueError("invalid callerAgentId")
         workspace = args["workspaceId"]
-        cwd = _workspace_cwd(workspace)
+        cwd = _workspace_cwd(workspace, cli_fn=run_cli)
         provider, model = args["provider"].split("/", 1)
         request = dict(
             provider=provider,
@@ -277,18 +312,19 @@ def _call(name, **args):
         for key in ("modeId", "thinkingOptionId", "features", "systemPrompt"):
             if key in args.get("settings", {}):
                 request["providerOptions" if key == "features" else key] = args["settings"][key]
-        request["idempotencyKey"] = request["labels"][REQUEST]
-        return _client(_cli("status"), request)
+        request["idempotencyKey"] = request["labels"][cfg.request_label]
+        return run_client(run_cli("status"), request)
     if name == "send_agent_prompt":
-        return _send(args)
+        return _send(args, cli_fn=run_cli)
     raise RuntimeError("Unsupported Paseo operation")
 
 
-def _send(args):
+def _send(args, *, cli_fn=None):
+    run_cli = cli_fn or _cli
     with tempfile.NamedTemporaryFile("w", encoding="utf8") as f:
         f.write(args["prompt"])
         f.flush()
-        result = _cli(
+        result = run_cli(
             "send",
             args["agentId"],
             "--prompt-file",

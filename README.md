@@ -164,6 +164,36 @@ Preview the next request before proceeding.
 - The transport uses the installed app's internal client and reads the local subscription database in read-only mode. App layout and database changes can break this integration. Remote daemons and other platforms have not been validated.
 - Use one router per task. Independent installations with separate journals cannot deduplicate each other's deliveries.
 
+## Using the core from a local launcher
+
+The CLI uses a built-in policy. A separate Python launcher can reuse its
+router and supply a policy explicitly. The CLI does not discover executable
+plugins in a working directory. Keep trusted adapter code and personal
+settings outside this checkout.
+
+For example, this adds an alternate default profile for the reader role
+without changing the built-in policy.
+
+```python
+from dataclasses import replace
+from paseo_flow.router import DEFAULT_POLICY
+
+routes = {**DEFAULT_POLICY.routes, "reader": ("Research", "Reader")}
+policy = replace(DEFAULT_POLICY, routes=routes)
+```
+
+Use the same policy to register routing commands and to run them. Prefer
+`routes.json` for a simple name change. The Python interface is intended
+for integrations that also need custom role prompts, a resident worker
+shared by several roles, or additional commands. Treat hooks as trusted
+code with the permissions of the launcher.
+
+To keep existing workers, preserve the launcher's cache directory, label
+names, task normalization, role prompt text and profile names. Use the same
+caller and workspace. Preview follow-ups and check worker IDs before
+sending anything. For a new independent integration use a separate cache
+and label namespace. Do not copy pending markers into another journal.
+
 ## Development
 
 ```sh

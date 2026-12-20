@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, nullcontext
 import copy
+from dataclasses import dataclass
 from datetime import datetime
 import fcntl
 import hashlib
@@ -60,6 +61,64 @@ class Blocked(Exception):
     """Safe diagnostic that can go directly in the compact summary."""
 
 
+@dataclass(frozen=True)
+class ResidentPolicy:
+    roles: frozenset[str]
+    scope_role: str
+    profile_name: str
+    normalize_task: object
+    reject_non_resident_task: object
+    find_candidate: object
+    lock_name: object
+    resume_check_op: str | None = None
+    turn_prompt: object = None
+    receipt_prompt: object = None
+    session_id: object = None
+    override_error: str = "resident tasks require the configured resident profile"
+    missing_error: str = "resident unavailable; cannot substitute another profile"
+    changed_error: str = "resident changed before delivery"
+    resume_error: str = "cannot verify closed resident identity and persistence; reconcile before retrying"
+
+
+@dataclass(frozen=True)
+class Policy:
+    routes: dict[str, tuple[str, ...]]
+    reader_roles: frozenset[str]
+    review_roles: frozenset[str]
+    reviewer_roles: tuple[str, ...]
+    delegating_implementers: frozenset[str]
+    subdelegation_roles: frozenset[str]
+    label_prefix: str = LABEL_PREFIX
+    scope_label: str = SCOPE
+    profile_label: str = PROFILE
+    request_label: str = REQUEST
+    note_prefix: str = NOTE_PREFIX
+    title_prefix: str = "paseo-flow"
+    diagnostic_commands: frozenset[str] = frozenset({"doctor", "attach"})
+    routes_path_fn: object = None
+    config_stamp_fn: object = None
+    role_prompt_fn: object = None
+    role_prompt_path_fn: object = None
+    turn_guard_fn: object = None
+    extra_cli_flags_fn: object = None
+    transport_loader: object = None
+    ops_runner: object = None
+    syncable_fn: object = None
+    resident: ResidentPolicy | None = None
+    resident_doctor: object = None
+    legacy_tier_scope: str | None = None
+
+
+DEFAULT_POLICY = Policy(
+    routes=DEFAULT_ROUTES,
+    reader_roles=frozenset(READER_ROLES),
+    review_roles=frozenset(REVIEWS),
+    reviewer_roles=REVIEWER_ROLES,
+    delegating_implementers=DELEGATING_IMPLEMENTERS,
+    subdelegation_roles=SUBDELEGATION_ROLES,
+)
+
+
 def config_dir():
     return CONFIG_DIR if CONFIG_DIR is not None else Path.home() / ".config" / "paseo-flow"
 
@@ -71,11 +130,14 @@ def paseo_config():
     return PASEO_CONFIG if PASEO_CONFIG is not None else Path.home() / ".paseo" / "config.json"
 
 
-def add_commands(commands):
+def add_commands(commands, *, policy=None):
+    p = policy or DEFAULT_POLICY
     for command in ("select-profile", "dispatch", "recover"):
         cli = commands.add_parser(command, allow_abbrev=False)
-        cli.add_argument("role", choices=sorted(DEFAULT_ROUTES))
+        cli.add_argument("role", choices=sorted(p.routes))
         cli.add_argument("--session", help="stable session ID (defaults to PASEO_AGENT_ID)")
+        if p.extra_cli_flags_fn is not None:
+            p.extra_cli_flags_fn(cli, command)
         cli.add_argument("--refresh", action="store_true")
         cli.add_argument("--dry-run", action="store_true")
         cli.add_argument("--workspace", required=command != "select-profile")
@@ -132,9 +194,11 @@ def load_json(path, default):
         return default
 
 
-def route_override(role):
-    config = load_json(config_dir() / "routes.json", {})
-    if not isinstance(config, dict) or set(config) - DEFAULT_ROUTES.keys():
+def route_override(role, *, policy=None):
+    p = policy or DEFAULT_POLICY
+    path = p.routes_path_fn() if p.routes_path_fn is not None else config_dir() / "routes.json"
+    config = load_json(path, {})
+    if not isinstance(config, dict) or set(config) - p.routes.keys():
         raise Blocked("invalid routes.json")
     for names in config.values():
         if (
@@ -147,21 +211,27 @@ def route_override(role):
     return config.get(role)
 
 
-def routes_for(role, profiles, override=None):
+def routes_for(role, profiles, override=None, *, policy=None):
+    p = policy or DEFAULT_POLICY
+    resident = p.resident
+    if resident is not None and role in resident.roles:
+        if override is not None and tuple(override) != p.routes[role]:
+            raise Blocked(resident.override_error)
+        return p.routes[role]
     if override is not None:
         return tuple(override)
-    builtins = DEFAULT_ROUTES[role]
+    builtins = p.routes[role]
     additions = {}
     for profile in profiles:
         name = profile["name"]
         if name in builtins:
             continue
-        fields = parse_notes(profile)
+        fields = parse_notes(profile, prefix=p.note_prefix)
         if fields is None:
             continue
         target = fields.get("role")
         matches = (
-            DEFAULT_ROUTES.get(target) == builtins
+            p.routes.get(target) == builtins
             if target is not None
             else any(
                 name.startswith(tier + " - ") and name[len(tier) + 3:].strip()
@@ -274,7 +344,8 @@ def quota(profile, usage, now):
     return eligible, tight
 
 
-def selection(snapshot, names, now):
+def selection(snapshot, names, now, *, policy=None):
+    p = policy or DEFAULT_POLICY
     profiles = {}
     reasons = {}
     for profile in snapshot["profiles"]:
@@ -289,8 +360,8 @@ def selection(snapshot, names, now):
         if not profile:
             reasons[name] = "missing"
             continue
-        directive = parse_notes(profile)
-        if directive is None or ("role" in directive and directive["role"] not in DEFAULT_ROUTES):
+        directive = parse_notes(profile, prefix=p.note_prefix)
+        if directive is None or ("role" in directive and directive["role"] not in p.routes):
             reasons[name] = "invalid-routing-notes"
             continue
         if (
@@ -324,16 +395,20 @@ def read_prompt(path):
     return value
 
 
-def _paseo_flow_labels(labels):
+def _scoped_labels(labels, prefix=LABEL_PREFIX):
     if not isinstance(labels, dict):
         raise Blocked("agent labels unavailable")
     out = {}
     for k, v in labels.items():
-        if isinstance(k, str) and k.startswith(LABEL_PREFIX):
+        if isinstance(k, str) and k.startswith(prefix):
             if not isinstance(v, str) or not v:
-                raise Blocked("invalid paseo-flow label")
+                raise Blocked(f"invalid {prefix.rstrip('-')} label")
             out[k] = v
     return out
+
+
+def _paseo_flow_labels(labels):
+    return _scoped_labels(labels, LABEL_PREFIX)
 
 
 def _cancelled_ids(frame):
@@ -395,12 +470,14 @@ def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegate
 
 
 def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, delegated=False,
-                delegable=True):
+                delegable=True, policy=None):
+    p = policy or DEFAULT_POLICY
     if is_create and review and args.delta is not None:
         if full_prompt is None:
             raise Blocked("fresh review requires --full-prompt-file")
         prompt = full_prompt
-    guard = turn_guard(
+    guard_fn = p.turn_guard_fn or turn_guard
+    guard = guard_fn(
         args.role,
         review,
         workspace=args.workspace,
@@ -409,6 +486,10 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
         delegated=delegated,
         delegable=delegable,
     )
+    if p.resident is not None and args.role in p.resident.roles and p.resident.turn_prompt is not None:
+        turn_text, _ = p.resident.turn_prompt(args.role)
+        if turn_text:
+            guard += "\n\n" + turn_text
     return f"{guard}\n\n{prompt}"
 
 
@@ -430,18 +511,32 @@ def launch_settings(profile, override):
 
 
 class Router:
-    def __init__(self, call, state, persist, now=None, *, require_delegated=False):
+    def __init__(self, call, state, persist, now=None, *, require_delegated=False, policy=None):
         self.call = call
         self.state = state
         self.persist = persist
         self.now = time.time() if now is None else now
         self._delegated = None
         self._require_delegated = require_delegated
+        self.policy = policy or DEFAULT_POLICY
+
+    def _stamp(self):
+        fn = self.policy.config_stamp_fn
+        return fn() if fn is not None else config_stamp()
+
+    def _role_prompt(self, role):
+        fn = self.policy.role_prompt_fn
+        return fn(role) if fn is not None else role_prompt(role)
+
+    def _role_prompt_path(self, role):
+        fn = self.policy.role_prompt_path_fn
+        return fn(role) if fn is not None else role_prompt_path(role)
 
     def profile(self, args, explicit, retired):
+        p = self.policy
         cache = self.session_state.get("profiles", {})
         age = self.now - cache.get("at", 0)
-        stamp = config_stamp()
+        stamp = self._stamp()
         refreshed = (
             args.refresh
             or args.quota_failed
@@ -449,18 +544,18 @@ class Router:
             or "snapshot" not in cache
             or "config" not in cache
             or cache["config"] != stamp
-            or any("notes" not in p for p in cache["snapshot"]["profiles"])
+            or any("notes" not in item for item in cache["snapshot"]["profiles"])
         )
         if refreshed:
             cache = self.refresh()
         while True:
             snapshot = cache["snapshot"]
-            names = routes_for(args.role, snapshot["profiles"], explicit)
+            names = routes_for(args.role, snapshot["profiles"], explicit, policy=p)
             skipped = retired | retired_before(names, args.quota_failed)
             candidates = [name for name in names if name not in skipped]
             if not candidates:
                 raise Blocked("no remaining configured profile")
-            for result, value in selection(snapshot, candidates, self.now):
+            for result, value in selection(snapshot, candidates, self.now, policy=p):
                 if result == "refresh" and not refreshed:
                     cache, refreshed = self.refresh(), True
                     break
@@ -471,9 +566,10 @@ class Router:
                     raise Blocked(f"no eligible configured profile ({codes})")
 
     def refresh(self):
+        p = self.policy
         self.session_state.pop("profiles", None)
         self.persist()
-        stamp = config_stamp()
+        stamp = self._stamp()
         result = self.call("list_profiles")
         # Preserve routing directives without copying the rest of the UI notes to disk.
         fields = {
@@ -490,12 +586,12 @@ class Router:
         }
         profiles = []
         for profile in result["profiles"]:
-            routing = parse_notes(profile)
+            routing = parse_notes(profile, prefix=p.note_prefix)
             # Keep invalid directives invalid when the cached route is evaluated.
             notes = (
-                NOTE_PREFIX + " " + " ".join(f"{k}={v}" for k, v in routing.items())
+                p.note_prefix + " " + " ".join(f"{k}={v}" for k, v in routing.items())
                 if routing
-                else (NOTE_PREFIX if routing is None else "")
+                else (p.note_prefix if routing is None else "")
             )
             profiles.append({**{k: v for k, v in profile.items() if k in fields}, "notes": notes})
         cached = {
@@ -522,7 +618,8 @@ class Router:
             return result["agents"]
         return [agent for agent in result["agents"] if agent.get("workspaceId") == workspace]
 
-    def verify_child_parent(self, agent_id, caller, workspace, expected_labels=None):
+    def verify_child_parent(self, agent_id, caller, workspace, expected_labels=None, *, resume=False):
+        p = self.policy
         if not isinstance(agent_id, str) or not agent_id:
             raise Blocked(
                 "created agent identity could not be verified; reconcile in Paseo before retrying"
@@ -541,12 +638,15 @@ class Router:
                 raise Blocked(
                     "worker labels do not match this dispatch; reconcile in Paseo before retrying"
                 )
-            if REQUEST in expected_labels and _paseo_flow_labels(row_labels) != expected_labels:
+            if p.request_label in expected_labels and (
+                _scoped_labels(row_labels, p.label_prefix) != expected_labels
+            ):
                 raise Blocked(
                     "worker labels do not match this dispatch; reconcile in Paseo before retrying"
                 )
+        allowed = {"closed"} if resume else LIVE
         row_status = str(row.get("status") or "").lower()
-        if expected_labels and (row.get("archivedAt") or row_status not in LIVE):
+        if expected_labels and (row.get("archivedAt") or row_status not in allowed):
             raise Blocked("created agent is not live; reconcile in Paseo before retrying")
         if row.get("parentAgentId") is not None and row.get("parentAgentId") != caller:
             raise Blocked("created agent parent mismatch; reconcile in Paseo before retrying")
@@ -557,12 +657,33 @@ class Router:
             raise Blocked(
                 "created agent identity could not be verified; reconcile in Paseo before retrying"
             )
-        if expected_labels and (snap.get("archived") or snap_status not in LIVE):
+        if expected_labels and (snap.get("archived") or snap_status not in allowed):
             raise Blocked("created agent is not live; reconcile in Paseo before retrying")
         if snap.get("workspaceId") is not None and snap.get("workspaceId") != workspace:
             raise Blocked("created agent workspace mismatch; reconcile in Paseo before retrying")
         if snap.get("parentAgentId") != caller:
             raise Blocked("created agent parent mismatch; reconcile in Paseo before retrying")
+        if resume:
+            resident = p.resident
+            if (
+                resident is None
+                or not resident.resume_check_op
+                or not expected_labels
+                or expected_labels.get(p.profile_label) != resident.profile_name
+                or self.call(
+                    resident.resume_check_op,
+                    agentId=agent_id,
+                    caller=caller,
+                    workspace=workspace,
+                    labels=expected_labels,
+                )
+                is not True
+            ):
+                raise Blocked(
+                    resident.resume_error
+                    if resident is not None
+                    else "cannot verify closed agent identity and persistence; reconcile before retrying"
+                )
         return snap
 
     def verify_workspace(self, workspace, parent_ws, source):
@@ -596,7 +717,7 @@ class Router:
     def _allow_cross_workspace(self, args):
         return (
             getattr(args, "command", None) in {"dispatch", "recover"}
-            and getattr(args, "role", None) in REVIEWER_ROLES
+            and getattr(args, "role", None) in self.policy.reviewer_roles
         )
 
     def _managed_ids(self):
@@ -638,6 +759,7 @@ class Router:
 
     def _check_delegating_record(self, agent_id, *, expected=None, allow_pending_task=None,
                                  caller_row=None):
+        p = self.policy
         records = self.state.get("dispatchRecords")
         if not isinstance(records, dict) or agent_id not in records:
             raise Blocked("a dispatch-managed leaf cannot delegate")
@@ -658,7 +780,7 @@ class Router:
             or record["depth"] != 1
         ):
             raise Blocked("a dispatch-managed leaf cannot delegate")
-        if not isinstance(role, str) or role not in DELEGATING_IMPLEMENTERS:
+        if not isinstance(role, str) or role not in p.delegating_implementers:
             raise Blocked("a dispatch-managed leaf cannot delegate")
         if not isinstance(rec_ws, str) or not rec_ws.strip():
             raise Blocked("delegating caller cannot cross workspaces")
@@ -666,19 +788,27 @@ class Router:
             raise Blocked("delegating caller root could not be verified")
         if not isinstance(parent_task, str) or not parent_task.strip():
             raise Blocked("delegating caller record mismatch")
+        if p.resident is not None:
+            try:
+                p.resident.reject_non_resident_task(parent_task)
+            except Blocked:
+                raise Blocked("delegating caller record mismatch") from None
         if task_key != digest(rec_ws, parent_task):
             raise Blocked("delegating caller record mismatch")
         if not isinstance(owner_session, str) or not HEX64_RE.fullmatch(owner_session):
             raise Blocked("delegating caller record mismatch")
         if (
             not isinstance(rec_labels, dict)
-            or set(rec_labels) != {SCOPE, PROFILE, REQUEST}
+            or set(rec_labels) != {p.scope_label, p.profile_label, p.request_label}
             or not all(isinstance(v, str) and v for v in rec_labels.values())
-            or not HEX64_RE.fullmatch(rec_labels[REQUEST])
+            or not HEX64_RE.fullmatch(rec_labels[p.request_label])
         ):
             raise Blocked("delegating caller record mismatch")
-        override = role_prompt(role)
-        if rec_labels[SCOPE] != digest(owner_session, task_key, role, None, override):
+        try:
+            override = self._role_prompt(role)
+        except OSError:
+            raise Blocked("delegating caller role prompt unavailable") from None
+        if rec_labels[p.scope_label] != digest(owner_session, task_key, role, None, override):
             raise Blocked("delegating caller record mismatch")
         if expected is not None:
             if (
@@ -688,14 +818,14 @@ class Router:
                 or parent_task != expected["task"]
                 or task_key != expected["taskKey"]
                 or owner_session != expected["session"]
-                or rec_labels[SCOPE] != expected["scope"]
-                or rec_labels[PROFILE] != expected["profile"]
+                or rec_labels[p.scope_label] != expected["scope"]
+                or rec_labels[p.profile_label] != expected["profile"]
             ):
                 raise Blocked("delegating caller record mismatch")
         if agent_id not in self.state.get("workers", ()):
             raise Blocked("delegating caller lacks a verified dispatch receipt")
-        expected_scope = rec_labels[SCOPE]
-        expected_profile = rec_labels[PROFILE]
+        expected_scope = rec_labels[p.scope_label]
+        expected_profile = rec_labels[p.profile_label]
         matched = 0
         for tk, tdata in self.state.get("tasks", {}).items():
             pending = tdata.get("pending")
@@ -731,7 +861,7 @@ class Router:
             raise Blocked("delegating caller lacks a verified dispatch receipt")
         if caller_row is not None:
             raw_labels = caller_row.get("labels", {})
-            if _paseo_flow_labels(raw_labels) != rec_labels:
+            if _scoped_labels(raw_labels, p.label_prefix) != rec_labels:
                 raise Blocked("delegating caller labels mismatch")
             if "paseo.parent-agent-id" in raw_labels and raw_labels["paseo.parent-agent-id"] != root:
                 raise Blocked("delegating caller parent mismatch")
@@ -789,7 +919,7 @@ class Router:
         root_raw_labels = root_row.get("labels", {})
         if (
             root in managed
-            or _paseo_flow_labels(root_raw_labels)
+            or _scoped_labels(root_raw_labels, self.policy.label_prefix)
             or "paseo.parent-agent-id" in root_raw_labels
         ):
             raise Blocked("root coordinator must be unmanaged")
@@ -861,7 +991,7 @@ class Router:
             )
         managed = self._managed_ids()
         raw_labels = agent.get("labels", {})
-        pf_labels = _paseo_flow_labels(raw_labels)
+        pf_labels = _scoped_labels(raw_labels, self.policy.label_prefix)
         is_managed = candidate in managed or bool(pf_labels)
         if is_managed:
             if not allow_delegation:
@@ -927,15 +1057,15 @@ class Router:
         for agent in agents:
             labels = agent.get("labels", {})
             if caller and agent.get("agentId") == caller:
-                if self._delegated is None and _paseo_flow_labels(labels):
+                if self._delegated is None and _scoped_labels(labels, self.policy.label_prefix):
                     raise Blocked("a dispatch-managed leaf cannot delegate")
                 continue
             if agent.get("agentId") in excluded:
                 continue
             status = str(agent.get("status") or "").lower()
-            if agent.get("archivedAt") or status not in LIVE or labels.get(SCOPE) != scope:
+            if agent.get("archivedAt") or status not in LIVE or labels.get(self.policy.scope_label) != scope:
                 continue
-            name = labels.get(PROFILE)
+            name = labels.get(self.policy.profile_label)
             if name not in names:
                 continue
             if agent.get("requiresAttention"):
@@ -967,9 +1097,13 @@ class Router:
     def run(self, args):
         from . import ops
 
+        p = self.policy
+        resident_cfg = p.resident
         self._delegated = None
-        if args.command in {"doctor", "attach"}:
-            return ops.run(self, args)
+        if args.command in p.diagnostic_commands:
+            if p.ops_runner is not None:
+                return p.ops_runner(self, args)
+            return ops.run(self, args, policy=p)
         recover = args.command == "recover"
         cancel_subscription = getattr(args, "cancel_subscription", None) if recover else None
         if recover:
@@ -996,19 +1130,30 @@ class Router:
             args.await_notify = cancel_subscription is None
         if args.command == "dispatch" and args.prepare_notify:
             args.dry_run = True
-        explicit = None if cancel_subscription is not None else route_override(args.role)
-        review = args.role in REVIEWS
+        explicit = None if cancel_subscription is not None else route_override(args.role, policy=p)
+        review = args.role in p.review_roles
         if (args.workspace is None) != (args.task is None) or any(
             value is not None and not value.strip() for value in (args.workspace, args.task)
         ):
             raise Blocked("provide both a nonempty workspace and task")
+        is_resident = resident_cfg is not None and args.role in resident_cfg.roles
+        if args.command == "dispatch" and resident_cfg is not None:
+            if is_resident:
+                args.task = resident_cfg.normalize_task(args.task)
+            else:
+                resident_cfg.reject_non_resident_task(args.task)
         allow_cross = self._allow_cross_workspace(args)
-        allow_delegation = args.command == "dispatch" and args.role in SUBDELEGATION_ROLES
+        allow_delegation = args.command == "dispatch" and args.role in p.subdelegation_roles
         caller, verified_agents = self.resolve_caller(args, allow_delegation=allow_delegation)
         expected_delegated = self._delegated
         if self._require_delegated and expected_delegated is None:
             raise Blocked("nested shared dispatch requires a verified delegating caller")
-        session = digest(args.session, caller)
+        session_input = (
+            resident_cfg.session_id(args.session, caller)
+            if is_resident and resident_cfg.session_id is not None
+            else args.session
+        )
+        session = digest(session_input, caller)
         task_key = digest(args.workspace, args.task)
         if cancel_subscription is None:
             self.session_state = self.state.setdefault("sessions", {}).setdefault(session, {})
@@ -1030,22 +1175,46 @@ class Router:
             raise Blocked("--confirmed-not-sent requires an actual dispatch")
         prompt = read_prompt(args.prompt_file)
         full_prompt = read_prompt(args.full_prompt_file) if args.full_prompt_file else None
-        prompt_path = role_prompt_path(args.role)
-        override = role_prompt(args.role)
-        scope = digest(session, task_key, args.role, args.frame, override)
+        prompt_path = None if is_resident else self._role_prompt_path(args.role)
+        override = None if is_resident else self._role_prompt(args.role)
+        role_scope = resident_cfg.scope_role if is_resident else args.role
+        scope = digest(session, task_key, role_scope, args.frame, override)
         pending = task.get("pending") if isinstance(task, dict) else None
+        legacy = False
+        tier = args.role in p.delegating_implementers or args.role == "small-implementer"
+        if p.legacy_tier_scope and tier and not override and cancel_subscription is None:
+            old_scope = digest(session, task_key, p.legacy_tier_scope, None, None)
+            old_request = digest(old_scope, None, prompt, full_prompt, args.quota_failed)
+            if pending:
+                legacy = "implementationRole" not in pending and pending.get("request") == old_request
+                if legacy:
+                    scope = old_scope
+            elif scope != old_scope:
+                old = task.get("frames", {}).get(old_scope, {}).get("completed", {}).get(old_request)
+                if old and old["agent"] not in self.state.get("dispatchRecords", {}):
+                    return {**old, "action": "already-sent"}
+        tier_meta = (
+            {"implementationRole": args.role}
+            if p.legacy_tier_scope and tier and not legacy
+            else {}
+        )
         if not args.dry_run and cancel_subscription is None:
             task = tasks.setdefault(task_key, task)
         if caller and expected_delegated is None and (
             caller in self._managed_ids()
             or any(
-                a.get("agentId") == caller and _paseo_flow_labels(a.get("labels", {}))
+                a.get("agentId") == caller and _scoped_labels(a.get("labels", {}), p.label_prefix)
                 for a in (verified_agents or ())
             )
         ):
             raise Blocked("a dispatch-managed leaf cannot delegate")
+        receipt_prompt = (
+            resident_cfg.receipt_prompt(args.role, prompt)
+            if is_resident and resident_cfg.receipt_prompt is not None
+            else prompt
+        )
         if cancel_subscription is not None:
-            request = digest(scope, args.delta, prompt, full_prompt, args.quota_failed)
+            request = digest(scope, args.delta, receipt_prompt, full_prompt, args.quota_failed)
             pending_choice = pending.get("choice") if isinstance(pending, dict) else None
             pending_agent = pending_choice.get("agent") if isinstance(pending_choice, dict) else None
             if (
@@ -1080,22 +1249,22 @@ class Router:
             frame = task.setdefault("frames", {}).setdefault(scope, {})
         cancelled = _cancelled_ids(frame)
         profiles = self.session_state.get("profiles", {}).get("snapshot", {}).get("profiles", ())
-        names = routes_for(args.role, profiles, explicit)
+        names = routes_for(args.role, profiles, explicit, policy=p)
         retired = set(frame.get("retired", ()))
         known_failure = not args.quota_failed or args.quota_failed in names
         warm_retired = retired | retired_before(names, args.quota_failed) if known_failure else retired
-        attempt = digest(scope, args.delta, prompt, full_prompt, sorted(warm_retired))
+        attempt = digest(scope, args.delta, receipt_prompt, full_prompt, sorted(warm_retired))
         # Keep the receipt stable when a UI edit changes the current candidate order.
-        request = digest(scope, args.delta, prompt, full_prompt, args.quota_failed)
+        request = digest(scope, args.delta, receipt_prompt, full_prompt, args.quota_failed)
         receipts = frame.get("completed", {})
 
         def deliver(choice, retired, expected=None):
             if choice["agent"] in cancelled:
                 raise Blocked("target agent was cancelled; reconcile in Paseo before retrying")
             creating = choice["action"] == "create"
-            labels = {SCOPE: scope, PROFILE: choice["profile"]}
+            labels = {p.scope_label: scope, p.profile_label: choice["profile"]}
             if creating:
-                labels[REQUEST] = attempt
+                labels[p.request_label] = attempt
             _, inventory = self._verify_caller(
                 caller,
                 args.workspace,
@@ -1108,9 +1277,23 @@ class Router:
                 self._require_delegated and self._delegated is None
             ):
                 raise Blocked("caller delegation state changed before delivery")
-            current = self.verify_child_parent(choice["agent"], caller, args.workspace, labels)
+            if is_resident:
+                target = resident_cfg.find_candidate(
+                    args, caller, inventory, frame, scope, excluded=cancelled
+                )
+                if not target or target["agentId"] != choice["agent"]:
+                    raise Blocked(resident_cfg.changed_error)
+                if not creating and target["status"] == "closed":
+                    choice.update(resumeOnSend=True, modelSyncDeferred=True)
+                else:
+                    choice.pop("resumeOnSend", None)
+                    choice.pop("modelSyncDeferred", None)
+            resume = is_resident and not creating and bool(choice.get("resumeOnSend"))
+            current = self.verify_child_parent(
+                choice["agent"], caller, args.workspace, labels, resume=resume
+            )
             delegable = False
-            if args.role in DELEGATING_IMPLEMENTERS and expected_delegated is None:
+            if args.role in p.delegating_implementers and expected_delegated is None and not legacy:
                 if creating:
                     delegable = True
                 else:
@@ -1137,6 +1320,7 @@ class Router:
                 agent=choice["agent"],
                 delegated=expected_delegated is not None,
                 delegable=delegable,
+                policy=p,
             )
             expected_provider = expected_model = None
             if choice.get("provider") and "/" in choice["provider"]:
@@ -1147,7 +1331,7 @@ class Router:
                 current_profiles = (
                     self.session_state.get("profiles", {}).get("snapshot", {}).get("profiles", ())
                 )
-                allowed_names = set(routes_for(args.role, current_profiles, explicit))
+                allowed_names = set(routes_for(args.role, current_profiles, explicit, policy=p))
                 if explicit is None and not args.quota_failed:
                     allowed_names.update(receipt["profile"] for receipt in receipts.values())
                 if choice["profile"] in retired or (
@@ -1167,7 +1351,7 @@ class Router:
                     expected_model and current["model"] != expected_model
                 ):
                     raise Blocked("worker model mismatch; reconcile in Paseo before retrying")
-            meta = {}
+            meta = tier_meta.copy()
             if allow_cross and expected_provider:
                 meta["expectedProvider"] = expected_provider
             if allow_cross and expected_model:
@@ -1191,8 +1375,8 @@ class Router:
                         "sent": False,
                         "handoff": {"tool": "subscribe_agent", "agentId": choice["agent"]},
                     }
-            if not creating and ops.syncable(args.role, choice["profile"]):
-                changed = ops.sync(self, args, caller, choice["agent"], labels, current)
+            if not creating and not resume and ops.syncable(args.role, choice["profile"], policy=p):
+                changed = ops.sync(self, args, caller, choice["agent"], labels, current, policy=p)
                 if changed:
                     if (
                         args.await_notify
@@ -1254,7 +1438,15 @@ class Router:
                 "depth": 2 if expected_delegated is not None else 1,
                 "labels": dict(labels),
             }
-            self.complete(task, frame, request, choice, retired, args.delta, record=record)
+            self.complete(
+                task,
+                frame,
+                request,
+                choice,
+                retired,
+                args.delta,
+                record=None if legacy else record,
+            )
             return choice
 
         if pending and pending.get("stage") == "create" and (
@@ -1277,7 +1469,7 @@ class Router:
             ):
                 raise Blocked("unverified create receipt")
             attempt = pending["attempt"]
-            matches = [a for a in verified_agents if a.get("labels", {}).get(REQUEST) == attempt]
+            matches = [a for a in verified_agents if a.get("labels", {}).get(p.request_label) == attempt]
             if len(matches) != 1:
                 raise Blocked("cannot prove one existing empty child")
             child = matches[0]
@@ -1327,7 +1519,7 @@ class Router:
                 matches = [
                     a
                     for a in self.agents(args.workspace)
-                    if a.get("labels", {}).get(REQUEST) == attempt
+                    if a.get("labels", {}).get(p.request_label) == attempt
                 ]
                 if len(matches) > 1 or (matches and pending["choice"]["action"] != "create"):
                     raise Blocked("inconsistent Paseo dispatch receipt")
@@ -1355,7 +1547,7 @@ class Router:
                     matches = [
                         a["agentId"]
                         for a in self.agents(args.workspace)
-                        if a.get("labels", {}).get(REQUEST) == attempt
+                        if a.get("labels", {}).get(p.request_label) == attempt
                     ]
                     if len(matches) > 1 or (target and matches != [target]):
                         raise Blocked("inconsistent Paseo dispatch receipt")
@@ -1377,20 +1569,36 @@ class Router:
             return {**previous, "action": "already-sent"}
 
         warm_names = set(names)
-        if explicit is None and not args.quota_failed:
+        if explicit is None and not args.quota_failed and not is_resident:
             warm_names.update(receipt["profile"] for receipt in receipts.values())
-        resident = (
-            self.warm(
-                args,
-                scope,
-                warm_names - warm_retired,
-                caller=caller,
-                agents=verified_agents,
-                excluded=cancelled,
+        if is_resident:
+            resident = resident_cfg.find_candidate(
+                args, caller, verified_agents, frame, scope, excluded=cancelled
             )
-            if known_failure
-            else None
-        )
+            if resident:
+                if not known_failure or resident_cfg.profile_name not in warm_names - warm_retired:
+                    raise Blocked(resident_cfg.missing_error)
+                if args.dry_run:
+                    self.verify_child_parent(
+                        resident["agentId"],
+                        caller,
+                        args.workspace,
+                        {p.scope_label: scope, p.profile_label: resident_cfg.profile_name},
+                        resume=resident["status"] == "closed",
+                    )
+        else:
+            resident = (
+                self.warm(
+                    args,
+                    scope,
+                    warm_names - warm_retired,
+                    caller=caller,
+                    agents=verified_agents,
+                    excluded=cancelled,
+                )
+                if known_failure
+                else None
+            )
         if review and resident and args.delta is None:
             raise Blocked("review frame already has an agent; use --delta or a new frame")
         if review and resident and args.quota_failed:
@@ -1409,16 +1617,18 @@ class Router:
             retired = warm_retired
             choice = {
                 "action": "reuse",
-                "profile": resident["labels"][PROFILE],
+                "profile": resident["labels"][p.profile_label],
                 "agent": resident["agentId"],
             }
+            if is_resident and args.dry_run and resident["status"] == "closed":
+                choice.update(resumeOnSend=True, modelSyncDeferred=True)
         else:
             profile, names, retired = self.profile(args, explicit, retired)
             settings = launch_settings(profile, override)
             choice = {"action": "create", **summary(profile, names, settings)}
         if args.dry_run:
             delegable = False
-            if args.role in DELEGATING_IMPLEMENTERS and expected_delegated is None:
+            if args.role in p.delegating_implementers and expected_delegated is None and not legacy:
                 if choice["action"] == "create":
                     delegable = True
                 else:
@@ -1435,10 +1645,11 @@ class Router:
                     delegable = self._matches_delegating_record(
                         choice["agent"], expected_deleg, resident
                     )
+            guard_fn = p.turn_guard_fn or turn_guard
             preview = {
                 **choice,
                 "dry_run": True,
-                "turnGuard": turn_guard(
+                "turnGuard": guard_fn(
                     args.role,
                     review,
                     workspace=args.workspace,
@@ -1450,8 +1661,12 @@ class Router:
             }
             if args.prepare_notify:
                 preview["handoff"] = {"next": "--await-notify"}
+            if is_resident and resident_cfg.turn_prompt is not None:
+                turn_text, turn_path = resident_cfg.turn_prompt(args.role)
+                if turn_text and turn_path is not None:
+                    preview["turnPromptPath"] = str(turn_path)
             if choice["action"] == "create":
-                preview["labels"] = {SCOPE: scope, PROFILE: profile["name"]}
+                preview["labels"] = {p.scope_label: scope, p.profile_label: profile["name"]}
                 if override is not None and prompt_path is not None:
                     preview["rolePromptPath"] = str(prompt_path)
             return preview
@@ -1474,6 +1689,7 @@ class Router:
             "owner": caller,
             "workspace": args.workspace,
             "awaited": args.await_notify,
+            **tier_meta,
             "attempt": attempt,
             "request": request,
             "retired": sorted(retired),
@@ -1483,10 +1699,10 @@ class Router:
         try:
             create_args = dict(
                 workspaceId=args.workspace,
-                title=f"paseo-flow {args.role}",
+                title=f"{p.title_prefix} {args.role}",
                 provider=choice["provider"],
                 settings=settings,
-                labels={SCOPE: scope, PROFILE: profile["name"], REQUEST: attempt},
+                labels={p.scope_label: scope, p.profile_label: profile["name"], p.request_label: attempt},
                 callerAgentId=caller,
             )
             result = self.call("create_agent", **create_args)
@@ -1541,8 +1757,8 @@ class Router:
             and type(existing.get("depth")) is int
             and existing.get("depth") == expected["depth"]
             and isinstance(existing.get("labels"), dict)
-            and existing["labels"].get(SCOPE) == expected["labels"][SCOPE]
-            and existing["labels"].get(PROFILE) == expected["labels"][PROFILE]
+            and existing["labels"].get(self.policy.scope_label) == expected["labels"][self.policy.scope_label]
+            and existing["labels"].get(self.policy.profile_label) == expected["labels"][self.policy.profile_label]
             and (not creating or existing["labels"] == expected["labels"])
         )
         if not same:
@@ -1576,33 +1792,37 @@ def summary(profile, names, settings):
     return out
 
 
-def routing_stem(directory, args):
+def routing_stem(directory, args, *, policy=None, load_json_fn=None):
     """Follow the creator's journal when Paseo exports its implicit default home."""
+    p = policy or DEFAULT_POLICY
+    reader = load_json_fn or load_json
     host, home = os.getenv("PASEO_HOST"), os.getenv("PASEO_HOME")
     current = digest(host, home)
     default = str(Path.home() / ".paseo")
     if (
         home not in (None, default)
         or args.command not in {"dispatch", "recover"}
-        or args.role not in SUBDELEGATION_ROLES
+        or args.role not in p.subdelegation_roles
     ):
         return current
     # Older installations may have pending work in both journals. Never merge
     # them or change a root's route. entry reloads the chosen file under lock.
     caller = os.getenv("PASEO_AGENT_ID") or args.session
     other = digest(host, default if home is None else None)
-    alternate = load_json(directory / f"{other}.json", {})
+    alternate = reader(directory / f"{other}.json", {})
     if caller not in alternate.get("dispatchRecords", {}):
         return current
-    local = load_json(directory / f"{current}.json", {})
+    local = reader(directory / f"{current}.json", {})
     if caller in local.get("dispatchRecords", {}) or caller in local.get("workers", ()):
         raise Blocked("ambiguous caller across default Paseo home journals")
     return other
 
 
-def _shared_nested_caller(path, args):
+def _shared_nested_caller(path, args, *, policy=None, load_json_fn=None):
     """Return caller UUID if eligible for a shared host lock, else None."""
-    if args.command not in {"dispatch", "recover"} or args.role not in SUBDELEGATION_ROLES:
+    p = policy or DEFAULT_POLICY
+    reader = load_json_fn or load_json
+    if args.command not in {"dispatch", "recover"} or args.role not in p.subdelegation_roles:
         return None
     env_caller = os.getenv("PASEO_AGENT_ID")
     if env_caller:
@@ -1617,7 +1837,7 @@ def _shared_nested_caller(path, args):
         return None
     if not all(isinstance(v, str) and v.strip() for v in (args.workspace, args.task)):
         return None
-    peek = load_json(path, {})
+    peek = reader(path, {})
     if not isinstance(peek, dict):
         return None
     workers = peek.get("workers")
@@ -1632,7 +1852,7 @@ def _shared_nested_caller(path, args):
         or rec.get("status") != "completed"
         or type(rec.get("depth")) is not int
         or rec["depth"] != 1
-        or rec.get("role") not in DELEGATING_IMPLEMENTERS
+        or rec.get("role") not in p.delegating_implementers
         or rec.get("workspace") != args.workspace
         or not isinstance(rec.get("task"), str)
         or not valid_subtask(args.task, subtask_prefix(rec["workspace"], rec["task"], caller_id))
@@ -1715,21 +1935,45 @@ def _merge_owned(latest, state, baseline, session_key, task_key):
     return changed, (has_s, base_s, has_t, base_t, base_w, base_r)
 
 
-def entry(args, cache, private_directory):
+def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
     try:
-        from .paseo_transport import call
+        p = policy or DEFAULT_POLICY
+        reader = load_json_fn or load_json
+        if p.transport_loader is not None:
+            call = p.transport_loader()
+        else:
+            from .paseo_transport import call
 
         args.session = args.session or os.getenv("PASEO_AGENT_ID")
         if not args.session or not args.session.strip():
             raise Blocked("supply a stable --session or run in a Paseo agent")
         directory = cache / "routing"
         private_directory(directory, create=True)
-        stem = routing_stem(directory, args)
+        stem = routing_stem(directory, args, policy=p, load_json_fn=reader)
         path = directory / f"{stem}.json"
-        diagnostic = args.command in {"doctor", "attach"}
-        nested_caller = None if diagnostic else _shared_nested_caller(path, args)
+        resident_cfg = p.resident
+        is_resident = (
+            resident_cfg is not None
+            and args.command in {"dispatch", "recover"}
+            and args.role in resident_cfg.roles
+        )
+        diagnostic = args.command in p.diagnostic_commands
+        nested_caller = (
+            None
+            if (is_resident or diagnostic)
+            else _shared_nested_caller(path, args, policy=p, load_json_fn=reader)
+        )
         with ExitStack() as stack:
-            if nested_caller:
+            if is_resident:
+                # Serialize aliases before inventory discovery, including across host spellings.
+                lock_file = resident_cfg.lock_name(
+                    os.getenv("PASEO_AGENT_ID") or args.session,
+                    args.workspace,
+                    args.task,
+                )
+                ticket_lock = stack.enter_context((directory / lock_file).open("a"))
+                fcntl.flock(ticket_lock, fcntl.LOCK_EX)
+            elif nested_caller:
                 caller_lock = stack.enter_context(
                     (directory / f"caller-{stem}-{digest(nested_caller)}.lock").open("a")
                 )
@@ -1742,7 +1986,7 @@ def entry(args, cache, private_directory):
             if not diagnostic:
                 host_lock = stack.enter_context((directory / f"{stem}.lock").open("a"))
                 fcntl.flock(host_lock, fcntl.LOCK_SH if nested_caller else fcntl.LOCK_EX)
-            state = load_json(path, {})
+            state = reader(path, {})
             session_key = digest(args.session, nested_caller) if nested_caller else None
             task_key = digest(args.workspace, args.task) if nested_caller else None
             baseline = (
@@ -1770,7 +2014,7 @@ def entry(args, cache, private_directory):
                     if nested_caller is None:
                         atomic_write(state)
                         return
-                    latest = load_json(path, {})
+                    latest = reader(path, {})
                     if not isinstance(latest, dict):
                         raise Blocked("invalid routing state")
                     changed, next_baseline = _merge_owned(
@@ -1785,6 +2029,7 @@ def entry(args, cache, private_directory):
                 state,
                 persist,
                 require_delegated=nested_caller is not None,
+                policy=p,
             ).run(args)
         return {"ok": True, **result}, 0
     except Blocked as error:
