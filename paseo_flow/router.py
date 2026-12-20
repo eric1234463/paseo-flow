@@ -281,8 +281,7 @@ def role_prompt_path(role):
     return None
 
 
-def role_prompt(role):
-    path = role_prompt_path(role)
+def _read_role_prompt_file(path):
     if path is None:
         return None
     try:
@@ -297,6 +296,10 @@ def role_prompt(role):
     if not text.strip():
         raise Blocked("invalid role prompt")
     return text.strip()
+
+
+def role_prompt(role):
+    return _read_role_prompt_file(role_prompt_path(role))
 
 
 def quota(profile, usage, now):
@@ -435,8 +438,9 @@ def valid_subtask(task, prefix):
 
 
 def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegated=False,
-               delegable=True):
-    if role in DELEGATING_IMPLEMENTERS and not delegated and delegable:
+               delegable=True, policy=None):
+    p = policy or DEFAULT_POLICY
+    if role in p.delegating_implementers and not delegated and delegable:
         ws = shlex.quote(workspace) if workspace else "<workspace>"
         prefix = (
             subtask_prefix(workspace, task, caller)
@@ -450,19 +454,27 @@ def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegate
             if caller
             else "Use your own agent UUID as --session if PASEO_AGENT_ID is unset"
         )
+        cli_name = p.title_prefix
+        if p.subdelegation_roles == SUBDELEGATION_ROLES:
+            sub_list = "reader, Explore, small-implementer"
+            sub_pipe = "reader|Explore|small-implementer"
+        else:
+            ordered = sorted(p.subdelegation_roles)
+            sub_list = ", ".join(ordered)
+            sub_pipe = "|".join(ordered)
         return (
             "You are a first-tier implementer. Do not approve permission requests.\n"
-            "Bounded two-level delegation (only after actual paseo-flow delivery, never from a preview or manual creation):\n"
+            f"Bounded two-level delegation (only after actual {cli_name} delivery, never from a preview or manual creation):\n"
             f"- Workspace (same workspace only): {ws}\n"
             f"- Task key prefix: {display_prefix} (append a slug matching [A-Za-z0-9][A-Za-z0-9._-]{{0,62}}[A-Za-z0-9], no '..', '/', ':' or spaces; reuse the same key on follow-ups)\n"
-            "- Allowed sub-roles: reader, Explore, small-implementer only (all sub-workers and all small-implementers are leaves; max 2 levels)\n"
-            f"- Dispatch: paseo-flow dispatch <reader|Explore|small-implementer> --workspace {ws} --task {example_task} --prompt-file <brief.md> --await-notify\n"
-            f"- Recover: paseo-flow recover <reader|Explore|small-implementer> --workspace {ws} --task {example_task} --prompt-file <original-brief.md>\n"
+            f"- Allowed sub-roles: {sub_list} only (all sub-workers and all small-implementers are leaves; max 2 levels)\n"
+            f"- Dispatch: {cli_name} dispatch <{sub_pipe}> --workspace {ws} --task {example_task} --prompt-file <brief.md> --await-notify\n"
+            f"- Recover: {cli_name} recover <{sub_pipe}> --workspace {ws} --task {example_task} --prompt-file <original-brief.md>\n"
             f"- Caller identity: {agent_note}; never substitute the root coordinator UUID.\n"
             "- Limits: assign disjoint files (brief constraint, not an OS sandbox); on action=subscribe call subscribe_agent for the returned agent ID and repeat the identical command; wait for results and verify before reporting. Only the root coordinator may request independent reviews (including cross-repo reviews). Return unresolved or blocked work to the coordinator."
         )
     guard = LEAF
-    if role in READER_ROLES:
+    if role in p.reader_roles:
         guard += " " + READ_ONLY + " Return at most 8 lines with evidence anchors and gaps."
     elif review:
         guard += " " + READ_ONLY
@@ -476,16 +488,27 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
         if full_prompt is None:
             raise Blocked("fresh review requires --full-prompt-file")
         prompt = full_prompt
-    guard_fn = p.turn_guard_fn or turn_guard
-    guard = guard_fn(
-        args.role,
-        review,
-        workspace=args.workspace,
-        task=args.task,
-        caller=agent,
-        delegated=delegated,
-        delegable=delegable,
-    )
+    if p.turn_guard_fn is not None:
+        guard = p.turn_guard_fn(
+            args.role,
+            review,
+            workspace=args.workspace,
+            task=args.task,
+            caller=agent,
+            delegated=delegated,
+            delegable=delegable,
+        )
+    else:
+        guard = turn_guard(
+            args.role,
+            review,
+            workspace=args.workspace,
+            task=args.task,
+            caller=agent,
+            delegated=delegated,
+            delegable=delegable,
+            policy=p,
+        )
     if p.resident is not None and args.role in p.resident.roles and p.resident.turn_prompt is not None:
         turn_text, _ = p.resident.turn_prompt(args.role)
         if turn_text:
@@ -526,11 +549,20 @@ class Router:
 
     def _role_prompt(self, role):
         fn = self.policy.role_prompt_fn
-        return fn(role) if fn is not None else role_prompt(role)
+        if fn is not None:
+            return fn(role)
+        path_fn = self.policy.role_prompt_path_fn
+        if path_fn is not None:
+            return _read_role_prompt_file(path_fn(role))
+        return role_prompt(role)
 
     def _role_prompt_path(self, role):
         fn = self.policy.role_prompt_path_fn
-        return fn(role) if fn is not None else role_prompt_path(role)
+        if fn is not None:
+            return fn(role)
+        if self.policy.role_prompt_fn is not None:
+            return None
+        return role_prompt_path(role)
 
     def profile(self, args, explicit, retired):
         p = self.policy
@@ -1182,14 +1214,14 @@ class Router:
         pending = task.get("pending") if isinstance(task, dict) else None
         legacy = False
         tier = args.role in p.delegating_implementers or args.role == "small-implementer"
-        if p.legacy_tier_scope and tier and not override and cancel_subscription is None:
+        if p.legacy_tier_scope and tier and not override:
             old_scope = digest(session, task_key, p.legacy_tier_scope, None, None)
             old_request = digest(old_scope, None, prompt, full_prompt, args.quota_failed)
             if pending:
                 legacy = "implementationRole" not in pending and pending.get("request") == old_request
                 if legacy:
                     scope = old_scope
-            elif scope != old_scope:
+            elif scope != old_scope and cancel_subscription is None:
                 old = task.get("frames", {}).get(old_scope, {}).get("completed", {}).get(old_request)
                 if old and old["agent"] not in self.state.get("dispatchRecords", {}):
                     return {**old, "action": "already-sent"}
@@ -1645,11 +1677,8 @@ class Router:
                     delegable = self._matches_delegating_record(
                         choice["agent"], expected_deleg, resident
                     )
-            guard_fn = p.turn_guard_fn or turn_guard
-            preview = {
-                **choice,
-                "dry_run": True,
-                "turnGuard": guard_fn(
+            if p.turn_guard_fn is not None:
+                rendered_guard = p.turn_guard_fn(
                     args.role,
                     review,
                     workspace=args.workspace,
@@ -1657,7 +1686,22 @@ class Router:
                     caller=choice.get("agent"),
                     delegated=expected_delegated is not None,
                     delegable=delegable,
-                ),
+                )
+            else:
+                rendered_guard = turn_guard(
+                    args.role,
+                    review,
+                    workspace=args.workspace,
+                    task=args.task,
+                    caller=choice.get("agent"),
+                    delegated=expected_delegated is not None,
+                    delegable=delegable,
+                    policy=p,
+                )
+            preview = {
+                **choice,
+                "dry_run": True,
+                "turnGuard": rendered_guard,
             }
             if args.prepare_notify:
                 preview["handoff"] = {"next": "--await-notify"}
@@ -1942,7 +1986,20 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
         if p.transport_loader is not None:
             call = p.transport_loader()
         else:
-            from .paseo_transport import call
+            from . import paseo_transport
+
+            if p == DEFAULT_POLICY:
+                call = paseo_transport.call
+            else:
+                t_cfg = paseo_transport.TransportConfig(
+                    note_prefix=p.note_prefix,
+                    request_label=p.request_label,
+                    client_id_prefix=p.label_prefix,
+                    resume_check_op=p.resident.resume_check_op if p.resident is not None else None,
+                )
+
+                def call(name, **kw):
+                    return paseo_transport.call(name, config=t_cfg, **kw)
 
         args.session = args.session or os.getenv("PASEO_AGENT_ID")
         if not args.session or not args.session.strip():

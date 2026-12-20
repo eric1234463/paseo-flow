@@ -83,7 +83,8 @@ def attach(agent, seconds):
 def syncable(role, name, *, policy=None):
     if policy is not None and policy.syncable_fn is not None:
         return policy.syncable_fn(role, name)
-    return role in READER_ROLES and name in ("Reader", "Fallback Reader")
+    readers = policy.reader_roles if policy is not None else READER_ROLES
+    return role in readers and name in ("Reader", "Fallback Reader")
 
 
 def run(router, args, *, policy=None, extra_command_handler=None, doctor_extension=None):

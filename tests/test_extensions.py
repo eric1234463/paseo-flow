@@ -1,5 +1,6 @@
 """Extension-seam tests proving custom policies do not contaminate public defaults."""
 
+import datetime
 import json
 import os
 from pathlib import Path
@@ -238,6 +239,488 @@ class ExtensionSeamTests(unittest.TestCase):
                 }
             )
             self.assertIs(res_resume, True)
+
+    def test_default_turn_guard_and_syncable_honor_policy_roles(self):
+        policy = router.Policy(
+            routes={
+                **router.DEFAULT_ROUTES,
+                "helper": ("Reader", "Fallback Reader"),
+                "custom-impl": ("Implementer", "Fallback Implementer"),
+            },
+            reader_roles=frozenset({"reader", "helper"}),
+            review_roles=router.DEFAULT_POLICY.review_roles,
+            reviewer_roles=router.DEFAULT_POLICY.reviewer_roles,
+            delegating_implementers=frozenset({"custom-impl"}),
+            subdelegation_roles=frozenset({"helper"}),
+            title_prefix="custom-flow",
+        )
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        prompt = root / "prompt.md"
+        prompt.write_text("Brief body", encoding="utf-8")
+        caller = "00000000-0000-4000-8000-000000000001"
+        agents = {
+            caller: dict(agentId=caller, workspaceId="ws", status="idle", labels={}, model="m")
+        }
+        sent = []
+
+        def fake(tool, **args):
+            if tool == "list_profiles":
+                return dict(
+                    profiles=[
+                        dict(name="Reader", provider="p", model="m", available=True, usageReportIds=[]),
+                        dict(name="Implementer", provider="p", model="m", available=True, usageReportIds=[]),
+                    ],
+                    usage={},
+                )
+            if tool == "list_agents":
+                return {"agents": list(agents.values())}
+            if tool == "get_agent_status":
+                a = agents[args["agentId"]]
+                return dict(
+                    status=a["status"],
+                    snapshot=dict(id=a["agentId"], model=a["model"], parentAgentId=a.get("parentAgentId")),
+                )
+            if tool == "create_agent":
+                aid = f"c-{len(agents)}"
+                agents[aid] = dict(
+                    agentId=aid,
+                    workspaceId=args["workspaceId"],
+                    status="idle",
+                    labels=args["labels"],
+                    model="m",
+                    parentAgentId=args["callerAgentId"],
+                )
+                return {"agentId": aid}
+            if tool == "send_agent_prompt":
+                sent.append(args["prompt"])
+                return {"success": True, "deliveryStatus": "queued"}
+            raise AssertionError(tool)
+
+        commands = cli.Parser(prog="custom-flow").add_subparsers(dest="command", required=True)
+        router.add_commands(commands, policy=policy)
+        state = {}
+        with patch.object(router, "CONFIG_DIR", root), patch.dict(os.environ, {}, clear=True):
+            h_dry = commands.choices["dispatch"].parse_args(
+                ["helper", "--session", caller, "--workspace", "ws", "--task", "t1", "--prompt-file", str(prompt), "--dry-run"]
+            )
+            h_dry.command = "dispatch"
+            preview = router.Router(fake, state, lambda: None, 1000, policy=policy).run(h_dry)
+            self.assertIn(router.READ_ONLY, preview["turnGuard"])
+            self.assertIn("Return at most 8 lines", preview["turnGuard"])
+
+            h_real = commands.choices["dispatch"].parse_args(
+                ["helper", "--session", caller, "--workspace", "ws", "--task", "t1", "--prompt-file", str(prompt)]
+            )
+            h_real.command = "dispatch"
+            router.Router(fake, state, lambda: None, 1000, policy=policy).run(h_real)
+            self.assertIn(router.READ_ONLY, sent[-1])
+            self.assertIn("Return at most 8 lines", sent[-1])
+
+            self.assertTrue(ops.syncable("helper", "Reader", policy=policy))
+            self.assertFalse(ops.syncable("Explore", "Reader", policy=policy))
+
+            i_dry = commands.choices["dispatch"].parse_args(
+                ["custom-impl", "--session", caller, "--workspace", "ws", "--task", "t2", "--prompt-file", str(prompt), "--dry-run"]
+            )
+            i_dry.command = "dispatch"
+            i_preview = router.Router(fake, state, lambda: None, 1000, policy=policy).run(i_dry)
+            self.assertNotIn(router.LEAF, i_preview["turnGuard"])
+            self.assertIn("custom-flow dispatch", i_preview["turnGuard"])
+            self.assertIn("custom-flow recover", i_preview["turnGuard"])
+            self.assertIn("Allowed sub-roles: helper only", i_preview["turnGuard"])
+
+            i_real = commands.choices["dispatch"].parse_args(
+                ["custom-impl", "--session", caller, "--workspace", "ws", "--task", "t2", "--prompt-file", str(prompt)]
+            )
+            i_real.command = "dispatch"
+            router.Router(fake, state, lambda: None, 1000, policy=policy).run(i_real)
+            self.assertNotIn(router.LEAF, sent[-1])
+            self.assertIn("custom-flow dispatch", sent[-1])
+
+    def test_entry_derives_transport_config_from_policy(self):
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        fresh_usage = [{"sourceId": "p", "id": "p", "fetchedAt": now_iso, "stale": False, "report": {"status": "available", "windows": [{"id": "w", "usedPct": 1}]}}]
+        closed_labels = {}
+
+        resident = router.ResidentPolicy(
+            roles=frozenset({"singleton"}),
+            scope_role="singleton",
+            profile_name="Singleton",
+            normalize_task=lambda t: t,
+            reject_non_resident_task=lambda t: None,
+            find_candidate=lambda args, caller, agents, frame, scope, excluded=(): (
+                next((a for a in agents if a["agentId"] == child and a.get("status") == "closed"), None)
+            ),
+            lock_name=lambda c, w, t: "singleton.lock",
+            resume_check_op="custom_resume",
+        )
+        policy = router.Policy(
+            routes={**router.DEFAULT_ROUTES, "singleton": ("Singleton",)},
+            reader_roles=router.DEFAULT_POLICY.reader_roles,
+            review_roles=router.DEFAULT_POLICY.review_roles,
+            reviewer_roles=router.DEFAULT_POLICY.reviewer_roles,
+            delegating_implementers=router.DEFAULT_POLICY.delegating_implementers,
+            subdelegation_roles=router.DEFAULT_POLICY.subdelegation_roles,
+            label_prefix="custom-flow-",
+            scope_label="custom-flow-scope",
+            profile_label="custom-flow-profile",
+            request_label="custom-flow-request",
+            note_prefix="custom-flow:",
+            title_prefix="custom-flow",
+            resident=resident,
+        )
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        cache = root / "cache"
+        prompt = root / "prompt.md"
+        prompt.write_text("Entry brief", encoding="utf-8")
+        caller = "00000000-0000-4000-8000-000000000001"
+        child = "00000000-0000-4000-8000-000000000002"
+        created = {}
+        client_calls = []
+
+        def fake_cli(*args):
+            if args == ("status",):
+                return {"localDaemon": True, "serverId": "srv", "home": str(root), "providers": [{"provider": "p", "available": True}]}
+            if args[0] == "usage":
+                return fresh_usage
+            if args[:2] == ("workspace", "ls"):
+                return [{"workspaceId": "ws", "cwd": "/repo", "background": False}]
+            if args[:1] == ("ls",):
+                rows = [{"id": caller, "name": "root", "status": "idle", "workspaceId": "ws", "labels": {}, "provider": "p", "cwd": "/repo"}]
+                if closed_labels:
+                    rows.append({"id": child, "name": "singleton", "status": "closed", "workspaceId": "ws", "labels": closed_labels, "provider": "p/m", "cwd": "/repo"})
+                elif created:
+                    rows.append({"id": child, "name": "child", "status": "idle", "workspaceId": "ws", "labels": created["labels"], "provider": "p/m", "cwd": "/repo"})
+                return rows
+            if args[0] == "inspect":
+                if args[1] == caller:
+                    return {"Id": caller, "Status": "idle", "Provider": "p", "Model": "m", "Cwd": "/repo"}
+                status_val = "closed" if closed_labels else "idle"
+                return {"Id": child, "Status": status_val, "Provider": "p", "Model": "m", "Cwd": "/repo", "ParentAgentId": caller, "WorkspaceId": "ws"}
+            if args[0] == "send":
+                return {"agentId": args[1], "status": "queued"}
+            raise AssertionError(args)
+
+        def fake_client(status, request=None, *, client_id_prefix="paseo-flow-"):
+            client_calls.append((client_id_prefix, request))
+            if request is None:
+                return {
+                    "profiles": [
+                        {"name": "Custom Reader", "provider": "p", "model": "m", "notes": "custom-flow: role=reader priority=1"},
+                        {"name": "Reader", "provider": "p", "model": "m", "notes": "paseo-flow: role=reader priority=1"},
+                        {"name": "Wrong Reader", "provider": "p", "model": "m", "notes": "paseo-flow: role=reader priority=0"},
+                    ]
+                }
+            if "resumeCheck" in request:
+                return True
+            created.update(request)
+            return {"agentId": child}
+
+        commands = cli.Parser(prog="custom-flow").add_subparsers(dest="command", required=True)
+        router.add_commands(commands, policy=policy)
+        args = commands.choices["dispatch"].parse_args(
+            ["reader", "--session", caller, "--workspace", "ws", "--task", "t1", "--prompt-file", str(prompt)]
+        )
+        args.command = "dispatch"
+        with patch.object(router, "CONFIG_DIR", root), \
+             patch.object(paseo_transport, "_cli", side_effect=fake_cli), \
+             patch.object(paseo_transport, "_client", side_effect=fake_client), \
+             patch.dict(os.environ, {}, clear=True):
+            out, code = router.entry(args, cache, cli.private_directory, policy=policy)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["profile"], "Custom Reader")
+        self.assertEqual(created["idempotencyKey"], created["labels"]["custom-flow-request"])
+        self.assertTrue(all(prefix == "custom-flow-" for prefix, _ in client_calls))
+
+        # Resume check op derived from policy.resident.resume_check_op works directly through router.entry().
+        sess_digest = router.digest(caller, caller)
+        task_digest = router.digest("ws", "singleton-t")
+        s_scope = router.digest(sess_digest, task_digest, "singleton", None, None)
+        closed_labels.update({"custom-flow-scope": s_scope, "custom-flow-profile": "Singleton"})
+        s_args = commands.choices["dispatch"].parse_args(
+            ["singleton", "--session", caller, "--workspace", "ws", "--task", "singleton-t", "--prompt-file", str(prompt), "--dry-run"]
+        )
+        s_args.command = "dispatch"
+        with patch.object(router, "CONFIG_DIR", root), \
+             patch.object(paseo_transport, "_cli", side_effect=fake_cli), \
+             patch.object(paseo_transport, "_client", side_effect=fake_client), \
+             patch.dict(os.environ, {}, clear=True):
+            s_out, s_code = router.entry(s_args, cache, cli.private_directory, policy=policy)
+        self.assertEqual(s_code, 0, s_out)
+        self.assertTrue(s_out["resumeOnSend"])
+        self.assertEqual(
+            client_calls[-1],
+            ("custom-flow-", {"resumeCheck": {"agentId": child, "caller": caller, "workspace": "ws", "labels": closed_labels}}),
+        )
+
+    def test_role_prompt_and_path_callbacks_do_not_split_brain(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        prompt = root / "prompt.md"
+        prompt.write_text("Task brief", encoding="utf-8")
+        custom_file = root / "custom-explore.md"
+        custom_file.write_text("---\nname: Explore\n---\nCustom explore body\n", encoding="utf-8")
+        caller = "00000000-0000-4000-8000-000000000001"
+        agents = {caller: dict(agentId=caller, workspaceId="ws", status="idle", labels={}, model="m")}
+
+        def fake(tool, **args):
+            if tool == "list_profiles":
+                return dict(profiles=[dict(name="Reader", provider="p", model="m", available=True, usageReportIds=[])], usage={})
+            if tool == "list_agents":
+                return {"agents": list(agents.values())}
+            if tool == "get_agent_status":
+                return dict(status="idle", snapshot=dict(id=caller, model="m", parentAgentId=None))
+            raise AssertionError(tool)
+
+        def run_dry(policy):
+            args = cli.parser().parse_args(
+                ["dispatch", "Explore", "--session", caller, "--workspace", "ws", "--task", "t", "--prompt-file", str(prompt), "--dry-run"]
+            )
+            with patch.object(router, "CONFIG_DIR", root), patch.dict(os.environ, {}, clear=True):
+                return router.Router(fake, {}, lambda: None, 1000, policy=policy).run(args)
+
+        p_fn_only = router.Policy(
+            routes=router.DEFAULT_ROUTES,
+            reader_roles=frozenset(router.READER_ROLES),
+            review_roles=frozenset(router.REVIEWS),
+            reviewer_roles=router.REVIEWER_ROLES,
+            delegating_implementers=router.DELEGATING_IMPLEMENTERS,
+            subdelegation_roles=router.SUBDELEGATION_ROLES,
+            role_prompt_fn=lambda role: "Inline body" if role == "Explore" else None,
+        )
+        out_fn = run_dry(p_fn_only)
+        self.assertNotIn("rolePromptPath", out_fn)
+        expected_fn_scope = router.digest(
+            router.digest(caller, caller), router.digest("ws", "t"), "Explore", None, "Inline body"
+        )
+        self.assertEqual(out_fn["labels"][router.SCOPE], expected_fn_scope)
+
+        p_path_only = router.Policy(
+            routes=router.DEFAULT_ROUTES,
+            reader_roles=frozenset(router.READER_ROLES),
+            review_roles=frozenset(router.REVIEWS),
+            reviewer_roles=router.REVIEWER_ROLES,
+            delegating_implementers=router.DELEGATING_IMPLEMENTERS,
+            subdelegation_roles=router.SUBDELEGATION_ROLES,
+            role_prompt_path_fn=lambda role: custom_file if role == "Explore" else None,
+        )
+        out_path = run_dry(p_path_only)
+        self.assertEqual(out_path["rolePromptPath"], str(custom_file))
+        expected_path_scope = router.digest(
+            router.digest(caller, caller), router.digest("ws", "t"), "Explore", None, "Custom explore body"
+        )
+        self.assertEqual(out_path["labels"][router.SCOPE], expected_path_scope)
+
+    def test_paseo_client_cjs_resume_check_fail_closed_cases(self):
+        if shutil.which("node") is None:
+            self.skipTest("node unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node_dir = root / "client" / "dist" / "node"
+            srv_dir = root / "server" / "dist" / "server" / "server"
+            node_dir.mkdir(parents=True)
+            srv_dir.mkdir(parents=True)
+            (srv_dir / "daemon-instance.js").write_text(
+                "exports.readDaemonInstance = async () => ({serverId:'srv', uid:process.getuid(), ownerEndpoint:'/tmp/sock'});\n",
+                encoding="utf-8",
+            )
+            (srv_dir / "owner-ipc.js").write_text(
+                "exports.isUnixOwnerEndpoint = () => true;\n",
+                encoding="utf-8",
+            )
+            (node_dir / "index.js").write_text(
+                """exports.createHostClient = () => ({
+  connect: async () => {},
+  close: async () => {},
+  fetchAgent: async () => ({agent: JSON.parse(process.env.FAKE_AGENT)}),
+});
+""",
+                encoding="utf-8",
+            )
+            script = Path(paseo_transport.HERE) / "paseo_client.cjs"
+            base = {
+                "id": "a1",
+                "workspaceId": "ws",
+                "status": "closed",
+                "provider": "pi",
+                "archivedAt": None,
+                "activeTurn": None,
+                "waitingOn": 0,
+                "pendingPermissions": [],
+                "requiresAttention": False,
+                "attentionReason": None,
+                "labels": {
+                    "paseo.parent-agent-id": "caller-1",
+                    "paseo.parent-server-id": "srv",
+                    "x-scope": "s1",
+                },
+                "persistence": {"provider": "pi", "sessionId": "sess-1", "nativeHandle": "h1"},
+            }
+            payload = json.dumps(
+                {
+                    "home": str(root),
+                    "serverId": "srv",
+                    "request": {
+                        "resumeCheck": {
+                            "agentId": "a1",
+                            "caller": "caller-1",
+                            "workspace": "ws",
+                            "labels": {"x-scope": "s1"},
+                        }
+                    },
+                }
+            )
+
+            def check(agent_obj):
+                proc = subprocess.run(
+                    ["node", str(script), str(root)],
+                    input=payload,
+                    env={**os.environ, "FAKE_AGENT": json.dumps(agent_obj)},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return json.loads(proc.stdout)
+
+            self.assertIs(check(base), True)
+            self.assertIs(check({**base, "requiresAttention": True, "attentionReason": "finished"}), True)
+            bad_cases = [
+                ("missing-native-handle", {**base, "persistence": {**base["persistence"], "nativeHandle": None}}),
+                ("empty-session-id", {**base, "persistence": {**base["persistence"], "sessionId": "   "}}),
+                ("wrong-provider", {**base, "persistence": {**base["persistence"], "provider": "other"}}),
+                ("archived", {**base, "archivedAt": 1}),
+                ("not-closed", {**base, "status": "idle"}),
+                ("active-turn", {**base, "activeTurn": "turn-1"}),
+                ("waiting-on", {**base, "waitingOn": 1}),
+                ("pending-permission", {**base, "pendingPermissions": [{}]}),
+                ("attention-non-finished", {**base, "requiresAttention": True, "attentionReason": "permission"}),
+                ("wrong-parent", {**base, "labels": {**base["labels"], "paseo.parent-agent-id": "other"}}),
+                ("wrong-server", {**base, "labels": {**base["labels"], "paseo.parent-server-id": "other"}}),
+                ("wrong-label", {**base, "labels": {**base["labels"], "x-scope": "other"}}),
+            ]
+            for label, obj in bad_cases:
+                with self.subTest(case=label):
+                    self.assertIs(check(obj), False)
+
+    def test_resident_legacy_tier_doctor_closed_and_transport_config(self):
+        # TransportConfig: bindings_path, missing_bindings_default=False, custom note_prefix and request_label.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_missing = paseo_transport.TransportConfig(
+                bindings_path=lambda: root / "missing.json",
+                missing_bindings_default=False,
+                note_prefix="custom-flow:",
+                request_label="custom-flow-request",
+            )
+            with self.assertRaises(FileNotFoundError):
+                paseo_transport._profiles({"providers": [{"provider": "p", "available": True}]}, [], [], config=cfg_missing)
+            bindings = root / "bindings.json"
+            bindings.write_text('{"p/m":["src"]}', encoding="utf-8")
+            cfg_ok = paseo_transport.TransportConfig(
+                bindings_path=lambda: bindings,
+                missing_bindings_default=False,
+                note_prefix="custom-flow:",
+                request_label="custom-flow-request",
+            )
+            prof = paseo_transport._profiles(
+                {"providers": [{"provider": "p", "available": True}]},
+                [{"provider": "p", "model": "m", "notes": "custom-flow: role=reader priority=1"}],
+                [{"sourceId": "src", "id": "src-1", "report": {"status": "available", "fetchedAt": "2999-01-01T00:00:00Z", "stale": False}}],
+                config=cfg_ok,
+            )
+            self.assertTrue(prof["profiles"][0]["available"])
+            self.assertEqual(prof["profiles"][0]["usageReportIds"], ["src-1"])
+
+        # ops.run doctor_extension handles closed_residents without marking them stale.
+        caller = "00000000-0000-4000-8000-000000000001"
+        closed_id = "00000000-0000-4000-8000-000000000002"
+
+        class FakeRouter:
+            state = {"tasks": {"t": {"pending": {"stage": "subscribe", "owner": caller, "workspace": "ws", "choice": {"agent": closed_id}}}}}
+
+            def resolve_caller(self, args):
+                return caller, [{"agentId": closed_id, "labels": {router.SCOPE: "s", router.PROFILE: "Singleton", "paseo.parent-agent-id": caller}}]
+
+            def call(self, name, **kw):
+                if name == "profile_settings":
+                    return []
+                if name == "subscriptions":
+                    return [closed_id]
+                return {"status": "closed", "snapshot": {"id": closed_id, "parentAgentId": caller, "model": "m"}}
+
+        class ClosedExt:
+            def prepare(self, args, c):
+                return {"seen": []}
+
+            def observe(self, st, aid, a, labels, info, snap, edges):
+                if labels.get(router.PROFILE) == "Singleton":
+                    st["seen"].append(aid)
+                    return True
+                return False
+
+            def finalize(self, st):
+                return {"residents": st["seen"]}
+
+        args = cli.parser().parse_args(["doctor", "--session", caller, "--workspace", "ws"])
+        doc = ops.run(FakeRouter(), args, doctor_extension=ClosedExt())
+        self.assertEqual(doc["residents"], [closed_id])
+        self.assertEqual(doc["staleSubscriptions"], [])
+        self.assertEqual(doc["pending"][0]["action"], "resume-original")
+
+        # Public Policy with legacy_tier_scope allows cancelling an unsent pre-upgrade subscribe checkpoint.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prompt = root / "prompt.md"
+            prompt.write_text("Legacy brief", encoding="utf-8")
+            policy = router.Policy(
+                routes=router.DEFAULT_ROUTES,
+                reader_roles=frozenset(router.READER_ROLES),
+                review_roles=frozenset(router.REVIEWS),
+                reviewer_roles=router.REVIEWER_ROLES,
+                delegating_implementers=router.DELEGATING_IMPLEMENTERS,
+                subdelegation_roles=router.SUBDELEGATION_ROLES,
+                legacy_tier_scope="implementer",
+            )
+            sess = router.digest(caller, caller)
+            tk = router.digest("ws", "legacy-task")
+            old_scope = router.digest(sess, tk, "implementer", None, None)
+            old_req = router.digest(old_scope, None, "Legacy brief", None, None)
+            state = {
+                "tasks": {
+                    tk: {
+                        "pending": {
+                            "stage": "subscribe",
+                            "owner": caller,
+                            "workspace": "ws",
+                            "request": old_req,
+                            "attempt": old_req,
+                            "retired": [],
+                            "choice": {"action": "create", "profile": "Implementer", "agent": "legacy-child"},
+                        }
+                    }
+                }
+            }
+
+            def fake(tool, **kw):
+                if tool == "list_agents":
+                    return {"agents": [{"agentId": caller, "workspaceId": "ws", "status": "idle", "labels": {}}]}
+                if tool == "get_agent_status":
+                    return {"status": "idle", "snapshot": {"id": caller, "model": "m", "parentAgentId": None}}
+                raise AssertionError(tool)
+
+            cancel_args = cli.parser().parse_args(
+                ["recover", "complex-implementer", "--session", caller, "--workspace", "ws", "--task", "legacy-task", "--prompt-file", str(prompt), "--cancel-subscription", "legacy-child"]
+            )
+            with patch.object(router, "CONFIG_DIR", root), patch.dict(os.environ, {}, clear=True):
+                res = router.Router(fake, state, lambda: None, 1000, policy=policy).run(cancel_args)
+            self.assertEqual(res, {"action": "cancelled", "agent": "legacy-child", "sent": False})
+            self.assertNotIn("pending", state["tasks"][tk])
+            self.assertEqual(state["tasks"][tk]["frames"][old_scope]["cancelled"], ["legacy-child"])
 
 
 if __name__ == "__main__":
