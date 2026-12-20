@@ -68,6 +68,22 @@ The default profile names are case-sensitive. Configure only the roles you need.
 
 Set permissions in Paseo itself. The router checks names, provider availability and usage. A role description cannot enforce filesystem access.
 
+**Check profile permissions before dispatch.** Without a route override, a
+profile called `Reader - Research` also qualifies as a fallback for Reader.
+The same `Tier - Name` convention applies to other default profiles.
+A single line in a custom profile's Paseo Notes can specify the role instead:
+
+```text
+paseo-flow: role=reader priority=10
+```
+
+Roles with the same default profile list share these additions. Priorities
+below 100 run before the defaults, and 100 or higher run after them. The
+default priority is 100. An optional `usage=source-a,source-b` adds checks
+to an existing usage mapping. It cannot establish a missing mapping or
+disable checks. A route override replaces automatic name and role matching
+for that role. Preview the selection before granting a task.
+
 To use existing profile names, add an ordered list to `~/.config/paseo-flow/routes.json`. For example, map the reader role to two profiles you already have.
 
 ```json
@@ -93,6 +109,11 @@ Review these files before use. They supply instructions to new agents.
 
 ### Concurrent helpers
 
+For follow-ups, keep the original coordinator, workspace, role, task key
+and role prompt. A different task key or implementation tier can start a new
+agent with an empty context. Put new instructions in the brief. Check
+`--prepare-notify` for `reuse` and the previous agent ID before sending.
+
 A verified first-level implementer receives a task prefix in its delivered brief. It can append a stable slug and request a reader, code exploration or a small implementation in the same workspace. The helper cannot delegate. Use separate files for parallel edits.
 
 Requests from different implementers can overlap. Each implementer's own requests queue. The router saves only the changes from that dispatch under a short journal lock. Coordinator operations wait for in-flight helper dispatches. No new flags are required.
@@ -116,6 +137,22 @@ Follow the subscription steps for each request. Supply the original requirements
 ### Recovery
 
 Run `paseo-flow doctor --workspace "$PASEO_WORKSPACE_ID"` from the coordinator. For a verified unsent subscription checkpoint, repeat the original awaited command or use `recover` with the same role, workspace, task and brief. If delivery is uncertain, inspect the child and timeline first. Use `--confirmed-not-sent` only when you have evidence the original request never reached it. Clearing receipts can cause duplicate work.
+
+If an unsent `subscribe` checkpoint is stuck because the child closed or
+the subscription tool is unavailable, you can abandon that specific
+checkpoint. Use the original request and the child ID returned by the
+handoff. For the quick start above:
+
+```sh
+paseo-flow recover reader --workspace "$PASEO_WORKSPACE_ID" \
+  --task docs-lookup --prompt-file "$brief" \
+  --cancel-subscription "$CHILD_ID"
+```
+
+Cancellation removes only the local unsent checkpoint. It does not archive
+the child, unsubscribe an existing listener or deliver a message. It cannot
+clear an uncertain create or send. After cancellation, preview a new brief
+before proceeding.
 
 ## Local data and compatibility
 

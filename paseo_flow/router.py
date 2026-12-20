@@ -113,6 +113,12 @@ def add_commands(commands):
                 action="store_true",
                 help="clear an uncertain attempt only after checking Paseo",
             )
+            if command == "recover":
+                cli.add_argument(
+                    "--cancel-subscription",
+                    metavar="CHILD_ID",
+                    help="clear a verified unsent pending subscription marker for this child",
+                )
 
 
 def digest(*parts):
@@ -952,14 +958,32 @@ class Router:
         if args.command in {"doctor", "attach"}:
             return ops.run(self, args)
         recover = args.command == "recover"
+        cancel_subscription = getattr(args, "cancel_subscription", None) if recover else None
         if recover:
-            if args.confirmed_not_sent or args.dry_run or args.prepare_notify:
+            if cancel_subscription is not None:
+                if (
+                    not isinstance(cancel_subscription, str)
+                    or not cancel_subscription.strip()
+                    or cancel_subscription != cancel_subscription.strip()
+                ):
+                    raise Blocked("--cancel-subscription requires an exact child ID")
+                if (
+                    args.confirmed_not_sent
+                    or args.dry_run
+                    or args.prepare_notify
+                    or args.await_notify
+                    or args.refresh
+                ):
+                    raise Blocked(
+                        "--cancel-subscription cannot be combined with other recovery or dispatch flags"
+                    )
+            elif args.confirmed_not_sent or args.dry_run or args.prepare_notify:
                 raise Blocked("recover only resumes verified unsent subscription work")
             args.command = "dispatch"
-            args.await_notify = True
+            args.await_notify = cancel_subscription is None
         if args.command == "dispatch" and args.prepare_notify:
             args.dry_run = True
-        explicit = route_override(args.role)
+        explicit = None if cancel_subscription is not None else route_override(args.role)
         review = args.role in REVIEWS
         if (args.workspace is None) != (args.task is None) or any(
             value is not None and not value.strip() for value in (args.workspace, args.task)
@@ -972,10 +996,15 @@ class Router:
         if self._require_delegated and expected_delegated is None:
             raise Blocked("nested shared dispatch requires a verified delegating caller")
         session = digest(args.session, caller)
-        self.session_state = self.state.setdefault("sessions", {}).setdefault(session, {})
         task_key = digest(args.workspace, args.task)
-        tasks = self.state.setdefault("tasks", {})
-        task = tasks.get(task_key, {})
+        if cancel_subscription is None:
+            self.session_state = self.state.setdefault("sessions", {}).setdefault(session, {})
+            tasks = self.state.setdefault("tasks", {})
+            task = tasks.get(task_key, {})
+        else:
+            self.session_state = {}
+            tasks = self.state.get("tasks", {})
+            task = tasks.get(task_key, {}) if isinstance(tasks, dict) else {}
         if args.command == "select-profile":
             profile, names, _ = self.profile(args, explicit, set())
             return summary(profile, names, launch_settings(profile, None))
@@ -991,8 +1020,8 @@ class Router:
         prompt_path = role_prompt_path(args.role)
         override = role_prompt(args.role)
         scope = digest(session, task_key, args.role, args.frame, override)
-        pending = task.get("pending")
-        if not args.dry_run:
+        pending = task.get("pending") if isinstance(task, dict) else None
+        if not args.dry_run and cancel_subscription is None:
             task = tasks.setdefault(task_key, task)
         if caller and expected_delegated is None and (
             caller in self._managed_ids()
@@ -1002,6 +1031,28 @@ class Router:
             )
         ):
             raise Blocked("a dispatch-managed leaf cannot delegate")
+        if cancel_subscription is not None:
+            request = digest(scope, args.delta, prompt, full_prompt, args.quota_failed)
+            pending_choice = pending.get("choice") if isinstance(pending, dict) else None
+            pending_agent = pending_choice.get("agent") if isinstance(pending_choice, dict) else None
+            if (
+                not caller
+                or not isinstance(pending, dict)
+                or pending.get("stage") != "subscribe"
+                or pending.get("owner") != caller
+                or pending.get("workspace") != args.workspace
+                or pending.get("request") != request
+                or not isinstance(pending_choice, dict)
+                or pending_choice.get("action") not in ("create", "reuse")
+                or not isinstance(pending_agent, str)
+                or not pending_agent
+                or pending_agent != cancel_subscription
+                or ("agent" in pending and pending["agent"] != pending_agent)
+            ):
+                raise Blocked("no matching pending subscription to cancel")
+            del task["pending"]
+            self.persist()
+            return {"action": "cancelled", "agent": pending_agent, "sent": False}
         if args.dry_run:
             frame = task.get("frames", {}).get(scope, {})
         else:

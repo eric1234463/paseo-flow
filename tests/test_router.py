@@ -126,7 +126,7 @@ class RoutingTests(unittest.TestCase):
         if session is None:
             session = self.caller if command == "dispatch" else "s"
         flags = ["--workspace", workspace, "--task", task]
-        if command == "dispatch":
+        if command in ("dispatch", "recover"):
             flags += ["--prompt-file", str(self.prompt)]
         args = cli.parser().parse_args([command, role, "--session", session, *flags, *extra])
         return router.Router(self.paseo, self.state, lambda: None, self.now).run(args)
@@ -596,6 +596,346 @@ class RoutingTests(unittest.TestCase):
                 "turnGuard": router.turn_guard("diff-review-agent", True),
             },
         )
+
+    def test_cancel_subscription_closed_child_allows_new_brief_without_daemon_writes(self):
+        pending = self.route("reader", "--await-notify")
+        self.assertEqual(pending["action"], "subscribe")
+        child = pending["agent"]
+        self.paseo.agents[child]["status"] = "closed"
+        task_key = router.digest("ws", "task")
+        persists = []
+
+        def cancel(role="reader", *extra, session=None, workspace="ws", task="task", child_id=child):
+            args = cli.parser().parse_args(
+                [
+                    "recover",
+                    role,
+                    "--session",
+                    session or self.caller,
+                    "--workspace",
+                    workspace,
+                    "--task",
+                    task,
+                    "--prompt-file",
+                    str(self.prompt),
+                    "--cancel-subscription",
+                    child_id,
+                    *extra,
+                ]
+            )
+            return router.Router(self.paseo, self.state, lambda: persists.append(1), self.now).run(args)
+
+        orig_call = self.paseo.__call__
+
+        def guard_call(tool, **args):
+            if tool in ("is_subscribed", "subscriptions", "list_profiles", "create_agent", "send_agent_prompt", "sync_model"):
+                raise AssertionError(f"unexpected call during cancel: {tool}")
+            if tool == "get_agent_status" and args.get("agentId") == child:
+                raise AssertionError("cancel must not inspect closed child")
+            return orig_call(tool, **args)
+
+        with patch.object(self.paseo, "__call__", side_effect=guard_call):
+            result = cancel()
+        self.assertEqual(result, {"action": "cancelled", "agent": child, "sent": False})
+        self.assertEqual(len(persists), 1)
+        self.assertNotIn("pending", self.state["tasks"][task_key])
+        self.assertNotIn(child, self.state.get("workers", ()))
+        self.assertNotIn(child, self.state.get("dispatchRecords", {}))
+        self.assertEqual(
+            sum(len(f.get("completed", {})) for f in self.state["tasks"][task_key].get("frames", {}).values()),
+            0,
+        )
+
+        with self.assertRaisesRegex(router.Blocked, "no verified unsent subscription"):
+            self.route("reader", command="recover", session=self.caller)
+
+        self.prompt.write_text("New replacement brief", encoding="utf-8")
+        replacement = self.route("reader")
+        self.assertEqual(replacement["action"], "create")
+        self.assertNotEqual(replacement["agent"], child)
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 1)
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[0]["agentId"], replacement["agent"])
+
+    def test_cancel_subscription_rejects_mismatched_and_incompatible_options(self):
+        pending = self.route("reader", "--await-notify")
+        child = pending["agent"]
+        task_key = router.digest("ws", "task")
+        saved_pending = json.dumps(self.state["tasks"][task_key]["pending"], sort_keys=True)
+        other_root = "20000000-0000-4000-8000-000000000002"
+        self.paseo.agents[other_root] = dict(
+            agentId=other_root, workspaceId="ws", status="idle", labels={}, model="gemini-example-impl"
+        )
+        other_ws_root = "20000000-0000-4000-8000-000000000003"
+        self.paseo.agents[other_ws_root] = dict(
+            agentId=other_ws_root, workspaceId="other-ws", status="idle", labels={}, model="gemini-example-impl"
+        )
+        persists = []
+
+        def run_cancel(role="reader", *extra, session=None, workspace="ws", task="task", child_id=child, prompt=None):
+            if prompt is not None:
+                self.prompt.write_text(prompt, encoding="utf-8")
+            else:
+                self.prompt.write_text("Original private brief", encoding="utf-8")
+            args = cli.parser().parse_args(
+                [
+                    "recover",
+                    role,
+                    "--session",
+                    session or self.caller,
+                    "--workspace",
+                    workspace,
+                    "--task",
+                    task,
+                    "--prompt-file",
+                    str(self.prompt),
+                    "--cancel-subscription",
+                    child_id,
+                    *extra,
+                ]
+            )
+            return router.Router(self.paseo, self.state, lambda: persists.append(1), self.now).run(args)
+
+        cases = [
+            ("wrong-child", dict(child_id="other-child")),
+            ("empty-child", dict(child_id="")),
+            ("blank-child", dict(child_id="   ")),
+            ("padded-child", dict(child_id=f" {child} ")),
+            ("wrong-role", dict(role="Explore")),
+            ("wrong-task", dict(task="other-task")),
+            ("wrong-session", dict(session=other_root)),
+            ("wrong-workspace", dict(session=other_ws_root, workspace="other-ws")),
+            ("wrong-brief", dict(prompt="Different brief")),
+            ("wrong-quota-failed", dict(extra=("--quota-failed", "Reader"))),
+            ("with-await-notify", dict(extra=("--await-notify",))),
+            ("with-refresh", dict(extra=("--refresh",))),
+            ("with-dry-run", dict(extra=("--dry-run",))),
+            ("with-prepare-notify", dict(extra=("--prepare-notify",))),
+            ("with-confirmed-not-sent", dict(extra=("--confirmed-not-sent",))),
+        ]
+        for label, kw in cases:
+            extra = kw.pop("extra", ())
+            with self.subTest(case=label), self.assertRaises(router.Blocked):
+                run_cancel(kw.pop("role", "reader"), *extra, **kw)
+            self.assertEqual(
+                json.dumps(self.state["tasks"][task_key]["pending"], sort_keys=True),
+                saved_pending,
+            )
+            self.assertEqual(persists, [])
+
+        # dispatch must not accept --cancel-subscription.
+        with self.assertRaises(ValueError):
+            cli.parser().parse_args(
+                [
+                    "dispatch",
+                    "reader",
+                    "--session",
+                    self.caller,
+                    "--workspace",
+                    "ws",
+                    "--task",
+                    "task",
+                    "--prompt-file",
+                    str(self.prompt),
+                    "--cancel-subscription",
+                    child,
+                ]
+            )
+
+        # Leaf caller cannot cancel.
+        self.state.setdefault("workers", []).append(self.caller)
+        with self.assertRaisesRegex(router.Blocked, "leaf cannot delegate"):
+            run_cancel()
+        self.state["workers"].remove(self.caller)
+        if not self.state["workers"]:
+            self.state.pop("workers")
+
+        # Mismatched top-level pending["agent"] fails closed.
+        self.state["tasks"][task_key]["pending"]["agent"] = "mismatch-id"
+        with self.assertRaises(router.Blocked):
+            run_cancel()
+        self.state["tasks"][task_key]["pending"].pop("agent")
+
+        self.assertEqual(persists, [])
+        self.assertEqual(self.paseo.steps("send_agent_prompt"), [])
+
+    def test_cancel_subscription_never_clears_create_send_legacy_or_unknown(self):
+        self.paseo.timeout = "create_agent"
+        with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+            self.route("reader", "--await-notify", task="t-uncertain")
+        self.paseo.timeout = None
+        task_key = router.digest("ws", "t-uncertain")
+        persists = []
+
+        def attempt_cancel(child_id):
+            args = cli.parser().parse_args(
+                [
+                    "recover",
+                    "reader",
+                    "--session",
+                    self.caller,
+                    "--workspace",
+                    "ws",
+                    "--task",
+                    "t-uncertain",
+                    "--prompt-file",
+                    str(self.prompt),
+                    "--cancel-subscription",
+                    child_id,
+                ]
+            )
+            return router.Router(self.paseo, self.state, lambda: persists.append(1), self.now).run(args)
+
+        pending = self.state["tasks"][task_key]["pending"]
+        # stage="create" (even if an agent ID is attached).
+        pending["agent"] = "agent-created"
+        pending["choice"]["agent"] = "agent-created"
+        with self.assertRaises(router.Blocked):
+            attempt_cancel("agent-created")
+        self.assertEqual(pending["stage"], "create")
+
+        for bad_stage in ("send", None, "unknown"):
+            with self.subTest(stage=bad_stage):
+                if bad_stage is None:
+                    pending.pop("stage", None)
+                else:
+                    pending["stage"] = bad_stage
+                with self.assertRaises(router.Blocked):
+                    attempt_cancel("agent-created")
+                self.assertIn("pending", self.state["tasks"][task_key])
+        self.assertEqual(persists, [])
+        self.assertEqual(self.paseo.steps("send_agent_prompt"), [])
+
+    def test_cancel_subscription_reviewer_frame_delta_and_no_impl_elevation(self):
+        # Reviewer initial subscribe cancel requires exact frame.
+        rev1 = self.review("--await-notify", task="t-rev")["agent"]
+        with self.assertRaises(router.Blocked):
+            self.route(
+                "diff-review-agent",
+                "--frame",
+                "branch:other",
+                "--cancel-subscription",
+                rev1,
+                command="recover",
+                session=self.caller,
+                task="t-rev",
+            )
+        cancelled = self.route(
+            "diff-review-agent",
+            "--frame",
+            "branch:frame-1",
+            "--cancel-subscription",
+            rev1,
+            command="recover",
+            session=self.caller,
+            task="t-rev",
+        )
+        self.assertEqual(cancelled, {"action": "cancelled", "agent": rev1, "sent": False})
+        self.assertEqual(self.state.get("sessions", {}).get(router.digest(self.caller, self.caller), {}).get("profiles", {}).get("snapshot", {}).get("profiles") is not None, True)
+        self.paseo.agents[rev1]["status"] = "closed"
+
+        # Complete a review on a new frame, then cancel a warm delta subscribe while preserving receipts.
+        rev2 = self.review("--frame", "branch:frame-2", task="t-rev")["agent"]
+        self.assertNotEqual(rev2, rev1)
+        self.prompt.write_text("Delta lines", encoding="utf-8")
+        delta_wait = self.review(
+            "--frame",
+            "branch:frame-2",
+            "--delta",
+            "1",
+            "--full-prompt-file",
+            str(self.full),
+            "--await-notify",
+            task="t-rev",
+        )
+        self.assertEqual((delta_wait["action"], delta_wait["agent"]), ("subscribe", rev2))
+        with self.assertRaises(router.Blocked):
+            self.route(
+                "diff-review-agent",
+                "--frame",
+                "branch:frame-2",
+                "--delta",
+                "2",
+                "--full-prompt-file",
+                str(self.full),
+                "--cancel-subscription",
+                rev2,
+                command="recover",
+                session=self.caller,
+                task="t-rev",
+            )
+        with self.assertRaises(router.Blocked):
+            self.route(
+                "diff-review-agent",
+                "--frame",
+                "branch:frame-2",
+                "--delta",
+                "1",
+                "--cancel-subscription",
+                rev2,
+                command="recover",
+                session=self.caller,
+                task="t-rev",
+            )
+        self.assertEqual(
+            self.route(
+                "diff-review-agent",
+                "--frame",
+                "branch:frame-2",
+                "--delta",
+                "1",
+                "--full-prompt-file",
+                str(self.full),
+                "--cancel-subscription",
+                rev2,
+                command="recover",
+                session=self.caller,
+                task="t-rev",
+            ),
+            {"action": "cancelled", "agent": rev2, "sent": False},
+        )
+        self.assertIn(rev2, self.state["workers"])
+        self.assertIn(rev2, self.state["dispatchRecords"])
+
+        # Cancelling an unsent implementer subscribe must not grant delegation authority.
+        self.prompt.write_text("Impl brief", encoding="utf-8")
+        impl_uuid = "40000000-0000-4000-8000-000000000001"
+        orig_override = self.paseo.create_override
+
+        def uuid_impl(aid, args):
+            row = self.paseo.agents.pop(aid)
+            row["agentId"] = impl_uuid
+            self.paseo.agents[impl_uuid] = row
+            return {"agentId": impl_uuid}
+
+        self.paseo.create_override = uuid_impl
+        try:
+            impl = self.route("implementer", "--await-notify", task="t-impl")["agent"]
+        finally:
+            self.paseo.create_override = orig_override
+        self.assertEqual(impl, impl_uuid)
+        self.assertEqual(
+            self.route(
+                "implementer",
+                "--cancel-subscription",
+                impl,
+                command="recover",
+                session=self.caller,
+                task="t-impl",
+            ),
+            {"action": "cancelled", "agent": impl, "sent": False},
+        )
+        self.assertNotIn(impl, self.state.get("dispatchRecords", {}))
+        self.assertNotIn(impl, self.state.get("workers", ()))
+        self.prompt.write_text("Subsequent impl brief", encoding="utf-8")
+        reuse_preview = self.route("implementer", "--dry-run", task="t-impl")
+        self.assertEqual((reuse_preview["action"], reuse_preview["agent"]), ("reuse", impl))
+        self.assertTrue(reuse_preview["turnGuard"].startswith(router.LEAF))
+        with self.assertRaisesRegex(router.Blocked, "leaf cannot delegate"):
+            self.route(
+                "reader",
+                session=impl,
+                task=f"{router.subtask_prefix('ws', 't-impl', impl)}r1",
+            )
 
 
 class CrossPaseo(Paseo):
@@ -1259,6 +1599,168 @@ class CrossWorkspaceReviewerTests(unittest.TestCase):
                 "recover", "advisor", session=self.parent, workspace="parent-ws", task="ADV-1"
             )
             self.assertEqual((sent["action"], sent["agent"]), ("create", child))
+
+    def test_cross_workspace_cancel_subscription_for_closed_reviewer(self):
+        with patch.dict(os.environ, {}, clear=True):
+            pending = self.run_cmd(
+                "dispatch",
+                "diff-review-agent",
+                "--await-notify",
+                session=self.parent,
+                workspace="target-a",
+                task="TASK-CANCEL",
+            )
+            self.assertEqual(pending["action"], "subscribe")
+            child = pending["agent"]
+            self.paseo.agents[child]["status"] = "closed"
+
+            with self.assertRaises(router.Blocked):
+                self.run_cmd(
+                    "recover",
+                    "diff-review-agent",
+                    "--cancel-subscription",
+                    child,
+                    session=self.other_parent,
+                    workspace="target-a",
+                    task="TASK-CANCEL",
+                )
+            with self.assertRaises(router.Blocked):
+                self.run_cmd(
+                    "recover",
+                    "diff-review-agent",
+                    "--cancel-subscription",
+                    child,
+                    session=self.parent,
+                    workspace="target-b",
+                    task="TASK-CANCEL",
+                )
+            result = self.run_cmd(
+                "recover",
+                "diff-review-agent",
+                "--cancel-subscription",
+                child,
+                session=self.parent,
+                workspace="target-a",
+                task="TASK-CANCEL",
+            )
+            self.assertEqual(result, {"action": "cancelled", "agent": child, "sent": False})
+            self.assertNotIn("pending", self.state["tasks"][router.digest("target-a", "TASK-CANCEL")])
+            self.prompt.write_text("Fresh cross-repo review brief", encoding="utf-8")
+            fresh = self.run_cmd(
+                "dispatch",
+                "diff-review-agent",
+                session=self.parent,
+                workspace="target-a",
+                task="TASK-CANCEL",
+            )
+            self.assertEqual(fresh["action"], "create")
+            self.assertNotEqual(fresh["agent"], child)
+
+    def test_cancel_subscription_persists_through_entry_for_nested_caller(self):
+        cache = self.root / "cache"
+        impl_uuid = "40000000-0000-4000-8000-000000000002"
+
+        def uuid_impl(aid, args):
+            row = self.paseo.agents.pop(aid)
+            row["agentId"] = impl_uuid
+            self.paseo.agents[impl_uuid] = row
+            return {
+                "agentId": impl_uuid,
+                "workspaceId": args["workspaceId"],
+                "parentAgentId": args.get("callerAgentId"),
+            }
+
+        with patch("paseo_flow.paseo_transport.call", self.paseo), patch.dict(os.environ, {}, clear=True):
+            self.paseo.create_override = uuid_impl
+            impl_args = cli.parser().parse_args(
+                [
+                    "dispatch",
+                    "implementer",
+                    "--session",
+                    self.parent,
+                    "--workspace",
+                    "parent-ws",
+                    "--task",
+                    "TASK-NESTED",
+                    "--prompt-file",
+                    str(self.prompt),
+                ]
+            )
+            impl_out, impl_code = router.entry(impl_args, cache, cli.private_directory)
+            self.paseo.create_override = None
+            self.assertEqual(impl_code, 0, impl_out)
+            impl = impl_out["agent"]
+            self.assertEqual(impl, impl_uuid)
+            sub_task = router.subtask_prefix("parent-ws", "TASK-NESTED", impl) + "lookup"
+
+            sub_args = cli.parser().parse_args(
+                [
+                    "dispatch",
+                    "reader",
+                    "--await-notify",
+                    "--session",
+                    impl,
+                    "--workspace",
+                    "parent-ws",
+                    "--task",
+                    sub_task,
+                    "--prompt-file",
+                    str(self.prompt),
+                ]
+            )
+            sub_out, sub_code = router.entry(sub_args, cache, cli.private_directory)
+            self.assertEqual(sub_code, 0, sub_out)
+            self.assertEqual(sub_out["action"], "subscribe")
+            child = sub_out["agent"]
+            self.paseo.agents[child]["status"] = "closed"
+
+            cancel_args = cli.parser().parse_args(
+                [
+                    "recover",
+                    "reader",
+                    "--session",
+                    impl,
+                    "--workspace",
+                    "parent-ws",
+                    "--task",
+                    sub_task,
+                    "--prompt-file",
+                    str(self.prompt),
+                    "--cancel-subscription",
+                    child,
+                ]
+            )
+            cancel_out, cancel_code = router.entry(cancel_args, cache, cli.private_directory)
+            self.assertEqual(
+                (cancel_code, cancel_out),
+                (0, {"ok": True, "action": "cancelled", "agent": child, "sent": False}),
+            )
+            journal = json.loads(
+                (cache / "routing" / f"{router.digest(None, None)}.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("pending", journal["tasks"][router.digest("parent-ws", sub_task)])
+            self.assertNotIn(child, journal["workers"])
+            self.assertNotIn(child, journal["dispatchRecords"])
+
+            self.prompt.write_text("New nested lookup after cancel", encoding="utf-8")
+            next_args = cli.parser().parse_args(
+                [
+                    "dispatch",
+                    "reader",
+                    "--session",
+                    impl,
+                    "--workspace",
+                    "parent-ws",
+                    "--task",
+                    sub_task,
+                    "--prompt-file",
+                    str(self.prompt),
+                ]
+            )
+            next_out, next_code = router.entry(next_args, cache, cli.private_directory)
+            self.assertEqual(next_code, 0, next_out)
+            self.assertEqual(next_out["action"], "create")
+            self.assertNotEqual(next_out["agent"], child)
 
 
 if __name__ == "__main__":

@@ -12,3 +12,11 @@ dist/
 .env
 .env.*
 *.log
+
+# Machine-local overrides, scratch files, and routing state
+/local/
+/.private/
+/.config/
+/.cache/
+/routes.json
+/usage-sources.json
