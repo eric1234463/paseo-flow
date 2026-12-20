@@ -1,0 +1,1265 @@
+"""Routing policy and cross-workspace reviewer tests using in-memory fakes."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from paseo_flow import cli, router
+
+
+class Paseo:
+    def __init__(self):
+        self.calls = []
+        self.profiles = {}
+        self.usage = {}
+        self.agents = {}
+        self.timeout = None
+        self.create_override = None
+        self.status_overrides = {}
+        self.hook = None
+
+    def add(self, name, provider, model, **fields):
+        self.profiles[name] = dict(
+            name=name,
+            provider=provider,
+            model=model,
+            available=True,
+            usageReportIds=[],
+            **fields,
+        )
+        return self.profiles[name]
+
+    def __call__(self, tool, **args):
+        self.calls.append((tool, args))
+        if self.timeout == tool:
+            raise RuntimeError("private upstream output")
+        if tool == "list_profiles":
+            return dict(profiles=list(self.profiles.values()), usage=self.usage)
+        if tool == "list_agents":
+            return {"agents": list(self.agents.values())}
+        if tool == "get_agent_status":
+            if args["agentId"] in self.status_overrides:
+                return self.status_overrides[args["agentId"]]
+            agent = self.agents[args["agentId"]]
+            res = dict(
+                status=agent["status"],
+                snapshot=dict(
+                    id=agent["agentId"],
+                    model=agent.get("model"),
+                    parentAgentId=agent.get("parentAgentId"),
+                ),
+            )
+            if self.hook is not None:
+                self.hook(tool, args, res)
+            return res
+        if tool == "is_subscribed":
+            return getattr(self, "subscribed", False)
+        if tool == "create_agent":
+            agent_id = f"agent-{len(self.agents) + 1}"
+            self.agents[agent_id] = dict(
+                agentId=agent_id,
+                workspaceId=args["workspaceId"],
+                status="idle",
+                labels=args["labels"],
+                model=args["provider"].split("/", 1)[1],
+                parentAgentId=args.get("callerAgentId"),
+            )
+            if self.create_override is not None:
+                return self.create_override(agent_id, args)
+            return {"agentId": agent_id}
+        if tool == "send_agent_prompt":
+            return {"success": True, "deliveryStatus": "queued"}
+        raise AssertionError(tool)
+
+    def steps(self, name):
+        return [args for tool, args in self.calls if tool == name]
+
+
+class RoutingTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.prompt = self.root / "prompt"
+        self.prompt.write_text("Original private brief", encoding="utf-8")
+        self.full = self.root / "full"
+        self.full.write_text("Full review scope", encoding="utf-8")
+        self.config = self.root / "config.json"
+        self.role_file = self.root / "diff-review-agent.md"
+        self.role_file.write_text("---\nmodel: ignored\n---\nExact role body\n", encoding="utf-8")
+        self.paseo = Paseo()
+        self.state = {}
+        self.now = 5000
+        self.paseo.add("Reader", "pi", "vendor/reader-a")
+        self.paseo.add("Fallback Reader", "pi", "vendor/reader-b")
+        self.paseo.add("Implementer", "antigravity", "gemini-example-impl", modeId="full-access")
+        self.paseo.add(
+            "Reviewer",
+            "codex",
+            "model-review-a",
+            modeId="auto-review",
+            thinkingOptionId="high",
+            options={"fast_mode": True},
+            systemPrompt="default",
+        )
+        self.paseo.add("Fallback Reviewer", "alt-provider", "model-review-b", modeId="bypass")
+        (self.root / "Explore.md").write_text("---\nmodel: ignored\n---\nRead role body\n", encoding="utf-8")
+        self.caller = "00000000-0000-4000-8000-000000000001"
+        self.paseo.agents[self.caller] = dict(
+            agentId=self.caller, workspaceId="ws", status="idle", labels={}, model="gemini-example-impl"
+        )
+        for swap in (
+            patch.object(router, "CONFIG_DIR", self.root),
+            patch.object(router, "ROLE_DIR", self.root),
+            patch.object(router, "PASEO_CONFIG", self.config),
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            swap.start()
+            self.addCleanup(swap.stop)
+
+    def route(self, role, *extra, command="dispatch", session=None, workspace="ws", task="task"):
+        if session is None:
+            session = self.caller if command == "dispatch" else "s"
+        flags = ["--workspace", workspace, "--task", task]
+        if command == "dispatch":
+            flags += ["--prompt-file", str(self.prompt)]
+        args = cli.parser().parse_args([command, role, "--session", session, *flags, *extra])
+        return router.Router(self.paseo, self.state, lambda: None, self.now).run(args)
+
+    def select(self, role, *extra, **kwargs):
+        return self.route(role, *extra, command="select-profile", **kwargs)
+
+    def review(self, *extra, **kwargs):
+        return self.route("diff-review-agent", "--frame", "branch:frame-1", *extra, **kwargs)
+
+    def test_profile_cache_is_per_session_and_expires(self):
+        self.select("reader")
+        self.select("reader")
+        self.assertEqual(len(self.paseo.steps("list_profiles")), 1)
+        self.select("reader", session="new")
+        self.select("reader", "--refresh")
+        self.now += router.TTL
+        self.select("reader")
+        self.assertEqual(len(self.paseo.steps("list_profiles")), 4)
+
+    def test_tight_or_stale_selected_tier_refreshes_once(self):
+        profile = self.paseo.profiles["Reader"]
+        profile["usageReportIds"] = ["acct"]
+        self.paseo.usage["acct"] = dict(status="available", stale=False, windows=[dict(usedPct=75)])
+        self.assertEqual(self.select("reader")["profile"], "Reader")
+        self.assertEqual(self.select("reader")["profile"], "Reader")
+        self.assertEqual(len(self.paseo.steps("list_profiles")), 2)
+        self.paseo.usage["acct"]["stale"] = True
+        self.assertEqual(self.select("reader", "--refresh")["profile"], "Fallback Reader")
+        self.assertEqual(len(self.paseo.steps("list_profiles")), 3)
+
+    def test_exhaustion_in_any_applicable_window_and_provider_availability(self):
+        self.paseo.profiles["Reader"]["usageReportIds"] = ["acct"]
+        self.paseo.usage["acct"] = dict(
+            status="available", stale=False, windows=[dict(usedPct=1), dict(usedPct=100)]
+        )
+        self.assertTrue(self.select("reader")["fallback"])
+        self.paseo.profiles["Fallback Reader"]["available"] = False
+        with self.assertRaisesRegex(router.Blocked, "Reader=quota,Fallback Reader=unavailable"):
+            self.select("reader", "--refresh")
+
+    def test_antigravity_uses_only_the_applicable_windows(self):
+        self.paseo.profiles["Implementer"]["usageReportIds"] = ["acct"]
+        self.paseo.usage["acct"] = dict(
+            status="available",
+            stale=False,
+            windows=[dict(id="gemini-5h", usedPct=4), dict(id="3p-weekly", usedPct=100)],
+        )
+        self.assertEqual(self.select("implementer")["profile"], "Implementer")
+
+    def test_custom_routes_and_dry_run_preserve_guards(self):
+        self.paseo.add("Extra Reader", "pi", "vendor/alt-reader")
+        config = self.root / "routes.json"
+        config.write_text(json.dumps({"reader": ["Extra Reader", "Reader"]}), encoding="utf-8")
+        result = self.route("reader", "--dry-run", "--refresh")
+        self.assertEqual(result["profile"], "Extra Reader")
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(self.paseo.steps("create_agent"), [])
+        self.assertEqual(self.state["tasks"], {})
+        config.write_text(json.dumps({"reader": ["Extra Reader", "Extra Reader"]}), encoding="utf-8")
+        with self.assertRaisesRegex(router.Blocked, "unique"):
+            self.select("reader")
+
+    def test_ui_suffixes_append_for_matching_named_roles_and_tiers(self):
+        self.paseo.add("Reader - UI", "pi", "vendor/alt-reader")
+        self.paseo.add("Fallback Reviewer - UI", "pi", "vendor/alt-reader")
+        self.paseo.add("Complex Implementer - UI", "pi", "vendor/alt-reader")
+        self.assertEqual(self.select("Explore")["profile"], "Reader")
+        self.assertEqual(self.select("complex-implementer")["profile"], "Implementer")
+        for name in ("Reader", "Fallback Reader", "Implementer", "Reviewer", "Fallback Reviewer"):
+            self.paseo.profiles[name]["available"] = False
+        self.assertEqual(self.select("Explore", "--refresh")["profile"], "Reader - UI")
+        self.assertEqual(self.select("complex-implementer")["profile"], "Complex Implementer - UI")
+        with self.assertRaisesRegex(router.Blocked, "no eligible"):
+            self.select("implementer")
+        self.assertEqual(self.review("--dry-run")["profile"], "Fallback Reviewer - UI")
+        self.assertEqual(self.paseo.steps("create_agent"), [])
+
+    def test_note_priority_supports_named_roles_and_quota_checks_in_dry_run(self):
+        early = self.paseo.add(
+            "Preferred in UI",
+            "pi",
+            "vendor/alt-reader",
+            notes="Explanation\npaseo-flow: role=reader priority=10 usage=pi",
+        )
+        early["usageReportIds"] = ["pi-quota"]
+        self.paseo.usage["pi-quota"] = dict(
+            status="available", stale=False, windows=[dict(usedPct=100)]
+        )
+        self.paseo.add("Reader - Prioritized", "pi", "vendor/alt-reader", notes="paseo-flow: priority=20")
+        self.paseo.add("Named fallback", "pi", "vendor/alt-reader", notes="paseo-flow: role=reader")
+        result = self.route("Explore", "--dry-run")
+        self.assertEqual(result["profile"], "Reader - Prioritized")
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(self.paseo.steps("create_agent"), [])
+        self.paseo.usage["pi-quota"]["windows"][0]["usedPct"] = 1
+        self.assertEqual(self.select("reader", "--refresh")["profile"], "Preferred in UI")
+        for name in ("Preferred in UI", "Reader - Prioritized", "Reader", "Fallback Reader"):
+            self.paseo.profiles[name]["available"] = False
+        self.assertEqual(self.select("reader", "--refresh")["profile"], "Named fallback")
+
+    def test_unknown_embedded_and_invalid_notes_do_not_route(self):
+        self.paseo.add(
+            "Reader - Unknown Role", "pi", "vendor/alt-reader", notes="paseo-flow: role=readerr priority=1"
+        )
+        self.paseo.add(
+            "Inline sentence",
+            "pi",
+            "vendor/alt-reader",
+            notes="Example paseo-flow: role=reader priority=1",
+        )
+        self.paseo.add("Reader - Invalid", "pi", "vendor/alt-reader", notes="paseo-flow: priority=bad")
+        self.assertEqual(self.select("reader")["profile"], "Reader")
+        self.paseo.profiles["Reader"]["notes"] = "paseo-flow: role=readerr"
+        self.assertEqual(self.select("reader", "--refresh")["profile"], "Fallback Reader")
+
+    def test_review_respects_paseo_profile_priority_even_on_same_provider(self):
+        self.paseo.add(
+            "Reviewer - Same Provider",
+            "codex",
+            "model-review-same",
+            notes="paseo-flow: role=reviewer priority=1",
+        )
+        result = self.review("--dry-run")
+        self.assertEqual(result["profile"], "Reviewer - Same Provider")
+        self.assertEqual(self.paseo.steps("create_agent"), [])
+
+    def test_explicit_override_wins_over_ui_priority_on_launch_and_warm_reuse(self):
+        self.paseo.add(
+            "UI review helper", "pi", "vendor/alt-reader", notes="paseo-flow: role=reader priority=1"
+        )
+        first = self.route("reader")
+        self.assertEqual(first["profile"], "UI review helper")
+        (self.root / "routes.json").write_text(json.dumps({"reader": ["Reader"]}), encoding="utf-8")
+        self.prompt.write_text("A follow-up with an explicit route", encoding="utf-8")
+        choice = self.route("reader", "--dry-run")
+        self.assertEqual((choice["action"], choice["profile"]), ("create", "Reader"))
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 1)
+
+    def test_cold_cache_refreshes_on_mtime_size_usage_change_and_old_notes_schema(self):
+        self.config.write_text("{}", encoding="utf-8")
+        self.select("reader")
+        self.paseo.add("UI Reader", "pi", "vendor/alt-reader", notes="paseo-flow: role=reader priority=1")
+        initial = self.config.stat()
+        os.utime(self.config, ns=(initial.st_atime_ns, initial.st_mtime_ns + 1_000_000_000))
+        self.assertEqual(self.select("reader")["profile"], "UI Reader")
+
+        previous = self.config.stat()
+        self.config.write_text('{"agentProfiles":[]}', encoding="utf-8")
+        os.utime(self.config, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        self.paseo.profiles["UI Reader"]["notes"] = "paseo-flow: role=reader priority=100"
+        self.state = json.loads(json.dumps(self.state))
+        self.assertEqual(self.select("reader")["profile"], "Reader")
+
+        usage_path = self.root / "usage-sources.json"
+        usage_path.write_text("{}", encoding="utf-8")
+        self.assertEqual(self.select("reader")["profile"], "Reader")
+
+        cache = next(iter(self.state["sessions"].values()))["profiles"]
+        for profile in cache["snapshot"]["profiles"]:
+            del profile["notes"]
+        self.paseo.profiles["UI Reader"]["notes"] = "paseo-flow: role=reader priority=1"
+        self.assertEqual(self.select("reader")["profile"], "UI Reader")
+        self.assertEqual(len(self.paseo.steps("list_profiles")), 5)
+
+    def test_note_only_resident_reuses_without_loading_profiles_even_after_config_edit(self):
+        self.paseo.add("Saved in UI", "pi", "vendor/alt-reader", notes="paseo-flow: role=reader priority=1")
+        first = self.route("Explore")
+        self.assertEqual(first["profile"], "Saved in UI")
+        self.assertEqual(self.paseo.steps("create_agent")[0]["settings"]["systemPrompt"], "Read role body")
+        self.config.write_text("{}", encoding="utf-8")
+        del next(iter(self.state["sessions"].values()))["profiles"]
+        self.prompt.write_text("Follow-up in same scope", encoding="utf-8")
+        result = self.route("Explore")
+        self.assertEqual((result["action"], result["agent"]), ("reuse", first["agent"]))
+        self.assertEqual(len(self.paseo.steps("list_profiles")), 1)
+
+    def test_ui_route_reordering_does_not_repeat_a_quota_fallback_request(self):
+        self.paseo.add("UI Reader", "pi", "vendor/alt-reader", notes="paseo-flow: role=reader priority=20")
+        original = self.route("reader", "--quota-failed", "UI Reader")
+        self.paseo.profiles["Reader"]["available"] = False
+        self.paseo.profiles["UI Reader"]["notes"] = "paseo-flow: role=reader priority=150"
+        self.select("reader", "--refresh")
+        duplicate = self.route("reader", "--quota-failed", "UI Reader")
+        self.assertEqual((duplicate["action"], duplicate["agent"]), ("already-sent", original["agent"]))
+        self.assertEqual(len(self.paseo.steps("create_agent")), 1)
+
+    def test_confirmed_reader_quota_falls_back_without_reusing_primary(self):
+        first = self.route("reader")
+        other = self.route("reader", "--quota-failed", "Reader")
+        self.assertEqual(other["profile"], "Fallback Reader")
+        self.assertEqual(
+            [s["agentId"] for s in self.paseo.steps("send_agent_prompt")],
+            [first["agent"], other["agent"]],
+        )
+
+    def test_warm_reuse_is_scoped_and_does_not_refresh_profiles(self):
+        first = self.route("reader")
+        self.prompt.write_text("Follow-up with a new question", encoding="utf-8")
+        self.assertEqual(self.route("reader")["agent"], first["agent"])
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[1]["activeTurnBehavior"], "queue")
+        self.assertEqual(len(self.paseo.steps("list_profiles")), 1)
+        other_caller = "00000000-0000-4000-8000-000000000002"
+        self.paseo.agents[other_caller] = dict(
+            agentId=other_caller, workspaceId="ws", status="idle", labels={}, model="gemini-example-impl"
+        )
+        other_ws_caller = "00000000-0000-4000-8000-000000000003"
+        self.paseo.agents[other_ws_caller] = dict(
+            agentId=other_ws_caller,
+            workspaceId="other",
+            status="idle",
+            labels={},
+            model="gemini-example-impl",
+        )
+        for dimensions in (
+            dict(session=other_caller),
+            dict(session=other_ws_caller, workspace="other"),
+            dict(task="other"),
+        ):
+            self.assertEqual(self.route("reader", **dimensions)["action"], "create")
+        self.assertEqual(
+            [s["agentId"] for s in self.paseo.steps("send_agent_prompt")].count(first["agent"]),
+            2,
+        )
+
+    def test_modes_and_role_override(self):
+        self.assertEqual(self.select("implementer")["mode"], "full-access")
+        self.assertEqual(self.route("implementer")["mode"], "full-access")
+        self.assertEqual(self.paseo.steps("create_agent")[0]["settings"]["modeId"], "full-access")
+
+        self.assertEqual(self.review("--quota-failed", "Reviewer")["mode"], "bypass")
+        self.assertEqual(self.paseo.steps("create_agent")[1]["settings"]["modeId"], "bypass")
+
+        self.route("reader")
+        self.assertNotIn("modeId", self.paseo.steps("create_agent")[2]["settings"])
+
+        result = self.review("--frame", "branch:frame-override")
+        launch = self.paseo.steps("create_agent")[3]
+        sent = self.paseo.steps("send_agent_prompt")[3]
+        self.assertEqual(result["mode"], "auto-review")
+        self.assertEqual(
+            launch["settings"],
+            dict(
+                modeId="auto-review",
+                thinkingOptionId="high",
+                features={"fast_mode": True},
+                systemPrompt="Exact role body",
+            ),
+        )
+        self.assertNotIn("initialPrompt", launch)
+        self.assertIn("Use read-only tools", sent["prompt"])
+        self.assertRegex(launch["labels"][router.REQUEST], r"^[0-9a-f]{64}$")
+        self.assertNotIn("Original private brief", json.dumps(self.state))
+
+    def test_review_requires_frame_and_supports_custom_order_and_delta(self):
+        args = cli.parser().parse_args(
+            [
+                "dispatch",
+                "diff-review-agent",
+                "--session",
+                self.caller,
+                "--workspace",
+                "ws",
+                "--task",
+                "t",
+                "--prompt-file",
+                str(self.prompt),
+            ]
+        )
+        with self.assertRaisesRegex(router.Blocked, "--frame"):
+            router.Router(self.paseo, self.state, lambda: None, self.now).run(args)
+        self.assertEqual(self.select("reviewer")["profile"], "Reviewer")
+        self.assertEqual(self.review("--dry-run")["profile"], "Reviewer")
+
+        first = self.review()
+        self.prompt.write_text("Changed lines only", encoding="utf-8")
+        result = self.review("--delta", "1")
+        self.assertEqual(result["agent"], first["agent"])
+        self.paseo.agents[first["agent"]]["status"] = "closed"
+        with self.assertRaisesRegex(router.Blocked, "--full-prompt-file"):
+            self.review("--delta", "2", "--quota-failed", "Reviewer")
+        fresh = self.review(
+            "--delta",
+            "2",
+            "--quota-failed",
+            "Reviewer",
+            "--full-prompt-file",
+            str(self.full),
+        )
+        self.assertEqual(fresh["profile"], "Fallback Reviewer")
+        self.assertNotIn("initialPrompt", self.paseo.steps("create_agent")[-1])
+        self.assertIn("Full review scope", self.paseo.steps("send_agent_prompt")[-1]["prompt"])
+        self.assertNotIn("Changed lines only", self.paseo.steps("send_agent_prompt")[-1]["prompt"])
+
+        self.assertEqual(self.review("--frame", "branch:frame-2")["action"], "create")
+
+        (self.root / "routes.json").write_text(
+            json.dumps({"diff-review-agent": ["Fallback Reviewer", "Reviewer"]}),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.review("--frame", "branch:frame-3")["profile"], "Fallback Reviewer")
+
+    def test_ambiguous_send_and_duplicate_ack_and_confirmed_not_sent(self):
+        first = self.route("reader")
+        self.assertEqual(self.route("reader")["action"], "already-sent")
+        self.assertEqual(len(self.paseo.steps("create_agent")), 1)
+
+        self.prompt.write_text("Another brief", encoding="utf-8")
+        self.paseo.timeout = "send_agent_prompt"
+        for _ in range(2):
+            with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+                self.route("reader")
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 2)
+        self.assertEqual(len(self.paseo.steps("create_agent")), 1)
+
+        self.paseo.timeout = "create_agent"
+        with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+            self.route("reader", task="t-create")
+        original = self.paseo.steps("create_agent")[-1]
+        self.prompt.write_text("Changed prompt", encoding="utf-8")
+        with self.assertRaisesRegex(router.Blocked, "same pending attempt"):
+            self.route("reader", "--confirmed-not-sent", task="t-create")
+        self.prompt.write_text("Another brief", encoding="utf-8")
+        self.paseo.agents["recovered"] = dict(
+            agentId="recovered",
+            workspaceId="ws",
+            status="idle",
+            labels=original["labels"],
+            model="vendor/reader-a",
+            parentAgentId=self.caller,
+        )
+        self.paseo.timeout = None
+        result = self.route("reader", "--confirmed-not-sent", task="t-create")
+        self.assertEqual((result["action"], result["agent"]), ("create", "recovered"))
+        self.assertEqual(self.route("reader", task="t-create")["action"], "already-sent")
+        self.assertEqual(first["agent"] != "recovered", True)
+
+    def test_cli_one_json_with_stdin_and_clean_home_cache(self):
+        cache = self.root / "cache"
+        with patch("paseo_flow.paseo_transport.call", self.paseo), \
+             patch.object(cli, "CACHE_DIR", cache), \
+             patch("sys.stdin", io.StringIO("brief")), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            code = cli.main(
+                [
+                    "dispatch",
+                    "reader",
+                    "--workspace",
+                    "ws",
+                    "--task",
+                    "t",
+                    "--session",
+                    self.caller,
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out.getvalue())["dry_run"])
+        self.assertEqual(self.paseo.steps("create_agent"), [])
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+
+    def test_uuid_session_env_precedence_and_post_create_guards(self):
+        caller_uuid = "20000000-0000-4000-8000-000000000001"
+        other_uuid = "30000000-0000-4000-8000-000000000002"
+        for uid in (caller_uuid, other_uuid):
+            self.paseo.agents[uid] = dict(
+                agentId=uid, workspaceId="ws", status="idle", labels={}, model="gemini-example-impl"
+            )
+        with patch.dict(os.environ, {"PASEO_AGENT_ID": caller_uuid}):
+            with self.assertRaisesRegex(router.Blocked, "conflicts"):
+                self.select("reader", session=other_uuid)
+            with self.assertRaisesRegex(router.Blocked, "conflicts"):
+                self.route("reader", "--dry-run", session=other_uuid)
+            res = self.route("reader", session="WORK_SESSION")
+        self.assertEqual(res["action"], "create")
+        self.assertEqual(self.paseo.steps("create_agent")[-1]["callerAgentId"], caller_uuid)
+
+        for bad in ("WORK_SESSION", "s", "00000000", "   "):
+            with self.assertRaises(router.Blocked):
+                self.route("reader", session=bad)
+            with self.assertRaises(router.Blocked):
+                self.route("reader", "--dry-run", session=bad)
+        self.assertEqual(self.select("reader", session="WORK_SESSION")["profile"], "Reader")
+
+        self.paseo.create_override = lambda aid, args: {
+            "agentId": aid,
+            "parentAgentId": "90000000-0000-4000-8000-000000000099",
+        }
+        with self.assertRaises(router.Blocked):
+            self.route("reader", session=caller_uuid, task="task-bad-parent")
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 1)
+
+    def test_phase1_pending_stages_and_sibling_redirect_and_recovery_recheck(self):
+        self.paseo.timeout = "create_agent"
+        with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+            self.route("reader", task="t-stage1")
+        self.paseo.timeout = None
+        pending = self.state["tasks"][router.digest("ws", "t-stage1")]["pending"]
+        self.assertEqual(pending["stage"], "create")
+        labels = self.paseo.steps("create_agent")[-1]["labels"]
+        self.paseo.agents["empty-child"] = dict(
+            agentId="empty-child",
+            workspaceId="ws",
+            status="closed",
+            labels=labels,
+            model="vendor/reader-a",
+            parentAgentId=self.caller,
+        )
+        with self.assertRaises(router.Blocked):
+            self.route("reader", "--confirmed-not-sent", task="t-stage1")
+        self.paseo.agents["empty-child"]["status"] = "idle"
+        recovered = self.route("reader", "--confirmed-not-sent", task="t-stage1")
+        self.assertEqual((recovered["action"], recovered["agent"]), ("create", "empty-child"))
+        self.assertEqual(self.route("reader", task="t-stage1")["action"], "already-sent")
+
+        self.paseo.create_override = lambda aid, args: {"agentId": "empty-child"}
+        with self.assertRaises(router.Blocked):
+            self.route("reader", task="t-redirect")
+        self.paseo.create_override = None
+
+        self.paseo.timeout = "send_agent_prompt"
+        with self.assertRaises(router.Blocked):
+            self.review(task="t-rev-send")
+        self.paseo.timeout = None
+        agent = self.paseo.steps("send_agent_prompt")[-1]["agentId"]
+        self.paseo.agents[agent]["parentAgentId"] = "90000000-0000-4000-8000-000000000099"
+        with self.assertRaises(router.Blocked):
+            self.review("--confirmed-not-sent", task="t-rev-send")
+
+        self.paseo.agents[agent]["parentAgentId"] = self.caller
+        resumed = self.review("--confirmed-not-sent", task="t-rev-send")
+        self.assertEqual((resumed["action"], resumed["agent"]), ("create", agent))
+
+    def test_dry_run_exposes_mcp_launch_fields_and_enables_warm_reuse(self):
+        sel = self.select("reviewer")
+        self.assertEqual(sel["thinkingOptionId"], "high")
+        self.assertEqual(sel["features"], {"fast_mode": True})
+        self.assertNotIn("labels", sel)
+
+        preview = self.review("--dry-run")
+        self.assertEqual(preview["action"], "create")
+        self.assertEqual(preview["thinkingOptionId"], "high")
+        self.assertEqual(preview["features"], {"fast_mode": True})
+        self.assertEqual(preview["rolePromptPath"], str(self.role_file))
+        self.assertEqual(preview["labels"][router.PROFILE], "Reviewer")
+        self.assertIn(router.SCOPE, preview["labels"])
+        self.assertEqual(self.state["tasks"], {})
+
+        self.paseo.agents["manual-rev-1"] = dict(
+            agentId="manual-rev-1",
+            workspaceId="ws",
+            status="idle",
+            labels=preview["labels"],
+            model="model-review-a",
+            parentAgentId=self.caller,
+        )
+        with self.assertRaisesRegex(router.Blocked, "--delta"):
+            self.review("--dry-run")
+        delta_preview = self.review("--dry-run", "--delta", "1", "--full-prompt-file", str(self.full))
+        self.assertEqual(
+            delta_preview,
+            {
+                "action": "reuse",
+                "profile": "Reviewer",
+                "agent": "manual-rev-1",
+                "dry_run": True,
+                "turnGuard": router.turn_guard("diff-review-agent", True),
+            },
+        )
+
+
+class CrossPaseo(Paseo):
+    def __init__(self):
+        super().__init__()
+        self.workspaces = []
+        self.extra_agents = []
+        self.workspace_has_more = False
+        self.subscribed = False
+
+    def __call__(self, tool, **args):
+        if tool == "list_workspaces":
+            self.calls.append((tool, args))
+            out = {"workspaces": list(self.workspaces)}
+            if self.workspace_has_more:
+                out["hasMore"] = True
+            return out
+        if tool == "list_agents":
+            self.calls.append((tool, args))
+            return {"agents": [*self.agents.values(), *self.extra_agents]}
+        if tool == "get_agent_status":
+            self.calls.append((tool, args))
+            if args["agentId"] in self.status_overrides:
+                return self.status_overrides[args["agentId"]]
+            agent = self.agents[args["agentId"]]
+            snap = dict(
+                id=agent["agentId"],
+                model=agent.get("model"),
+                parentAgentId=agent.get("parentAgentId"),
+                workspaceId=agent.get("workspaceId"),
+                archived=bool(agent.get("archivedAt")),
+            )
+            if "provider" in agent:
+                snap["provider"] = agent["provider"]
+            res = dict(status=agent["status"], snapshot=snap)
+            if self.hook is not None:
+                self.hook(tool, args, res)
+            return res
+        if tool == "create_agent":
+            self.calls.append((tool, args))
+            if self.timeout == tool:
+                raise RuntimeError("private upstream output")
+            provider, model = args["provider"].split("/", 1)
+            agent_id = f"agent-{len(self.agents) + 1}"
+            self.agents[agent_id] = dict(
+                agentId=agent_id,
+                workspaceId=args["workspaceId"],
+                status="idle",
+                labels=args["labels"],
+                provider=provider,
+                model=model,
+                parentAgentId=args.get("callerAgentId"),
+            )
+            if self.create_override is not None:
+                return self.create_override(agent_id, args)
+            return {
+                "agentId": agent_id,
+                "workspaceId": args["workspaceId"],
+                "parentAgentId": args.get("callerAgentId"),
+            }
+        return super().__call__(tool, **args)
+
+
+class CrossWorkspaceReviewerTests(unittest.TestCase):
+    def setUp(self):
+        RoutingTests.setUp(self)
+        self.paseo = CrossPaseo()
+        self.paseo.add("Reader", "pi", "vendor/reader-a")
+        self.paseo.add("Advisor", "codex", "model-review-a")
+        self.paseo.add("Implementer", "antigravity", "gemini-example-impl", modeId="full-access")
+        self.paseo.add(
+            "Reviewer",
+            "codex",
+            "model-review-a",
+            modeId="auto-review",
+            thinkingOptionId="high",
+            options={"fast_mode": True},
+            systemPrompt="default",
+        )
+        self.paseo.add("Fallback Reviewer", "alt-provider", "model-review-b", modeId="bypass")
+        for role in ("advisor", "plan-check-agent", "implementation-agent"):
+            (self.root / f"{role}.md").write_text(
+                f"---\nmodel: ignored\n---\nBody for {role}\n", encoding="utf-8"
+            )
+        self.parent = "10000000-0000-4000-8000-000000000001"
+        self.other_parent = "10000000-0000-4000-8000-000000000002"
+        self.paseo.agents[self.parent] = dict(
+            agentId=self.parent, workspaceId="parent-ws", status="idle", labels={}, model="gemini-example-impl"
+        )
+        self.paseo.agents[self.other_parent] = dict(
+            agentId=self.other_parent,
+            workspaceId="parent-b",
+            status="idle",
+            labels={},
+            model="gemini-example-impl",
+        )
+        self.paseo.workspaces = [
+            dict(workspaceId="parent-ws", cwd="/parent", background=False),
+            dict(workspaceId="parent-b", cwd="/parent-b", background=False),
+            dict(workspaceId="target-a", cwd="/target-a", background=False),
+            dict(workspaceId="target-b", cwd="/target-b", background=False),
+        ]
+
+    def run_cmd(
+        self,
+        command,
+        role="diff-review-agent",
+        *extra,
+        session=None,
+        workspace="target-a",
+        task="TASK-1",
+        frame="pr-1:f1",
+        prompt_file=None,
+    ):
+        if role.startswith("-"):
+            extra = (role, *extra)
+            role = "diff-review-agent"
+        argv = [command, role, "--workspace", workspace, "--task", task]
+        if session is not None:
+            argv += ["--session", session]
+        if command != "select-profile":
+            if role in router.REVIEWS and frame is not None:
+                argv += ["--frame", frame]
+            argv += ["--prompt-file", str(prompt_file or self.prompt)]
+        args = cli.parser().parse_args([*argv, *extra])
+        return router.Router(self.paseo, self.state, lambda: None, self.now).run(args)
+
+    def test_cross_workspace_dispatch_and_delta_reuse_for_both_reviewer_roles(self):
+        for role, ws, env_mode in (("diff-review-agent", "target-a", True), ("reviewer", "target-b", False)):
+            with self.subTest(role=role, env_mode=env_mode):
+                env = {"PASEO_AGENT_ID": self.parent} if env_mode else {}
+                session = "alias" if env_mode else self.parent
+                with patch.dict(os.environ, env, clear=True):
+                    preview = self.run_cmd("dispatch", role, "--dry-run", session=session, workspace=ws)
+                    self.assertEqual(preview["action"], "create")
+                    self.assertEqual(preview["profile"], "Reviewer")
+                    self.assertIn(router.READ_ONLY, preview["turnGuard"])
+                    created = self.run_cmd("dispatch", role, session=session, workspace=ws)
+                    self.assertEqual(created["action"], "create")
+                    create_call = self.paseo.steps("create_agent")[-1]
+                    self.assertEqual(create_call["workspaceId"], ws)
+                    self.assertEqual(create_call["callerAgentId"], self.parent)
+                    self.assertNotIn("initialPrompt", create_call)
+                    send_call = self.paseo.steps("send_agent_prompt")[-1]
+                    self.assertEqual(send_call["agentId"], created["agent"])
+                    self.assertIn(router.READ_ONLY, send_call["prompt"])
+                    self.assertEqual(self.paseo.agents[created["agent"]]["workspaceId"], ws)
+                    self.assertEqual(self.paseo.agents[created["agent"]]["parentAgentId"], self.parent)
+
+                    profiles_before = len(self.paseo.steps("list_profiles"))
+                    self.prompt.write_text(f"Delta round for {role}", encoding="utf-8")
+                    reused = self.run_cmd(
+                        "dispatch",
+                        role,
+                        "--delta",
+                        "1",
+                        "--full-prompt-file",
+                        str(self.full),
+                        session=session,
+                        workspace=ws,
+                    )
+                    self.assertEqual((reused["action"], reused["agent"]), ("reuse", created["agent"]))
+                    self.assertEqual(len(self.paseo.steps("list_profiles")), profiles_before)
+                    self.prompt.write_text("Original private brief", encoding="utf-8")
+
+    def test_cross_workspace_warm_reuse_handles_ls_combined_provider_format(self):
+        with patch.dict(os.environ, {}, clear=True):
+            created = self.run_cmd("dispatch", session=self.parent, workspace="target-a")
+            child = created["agent"]
+            orig_call = self.paseo.__call__
+
+            def real_shape(tool, **args):
+                res = orig_call(tool, **args)
+                if tool == "list_agents":
+                    return {
+                        "agents": [
+                            {**a, "provider": f'{a["provider"]}/{a["model"]}'}
+                            if a["agentId"] == child
+                            else a
+                            for a in res["agents"]
+                        ]
+                    }
+                return res
+
+            self.prompt.write_text("Delta with real ls provider/model shape", encoding="utf-8")
+            reused = router.Router(real_shape, self.state, lambda: None, self.now).run(
+                cli.parser().parse_args(
+                    [
+                        "dispatch",
+                        "diff-review-agent",
+                        "--session",
+                        self.parent,
+                        "--workspace",
+                        "target-a",
+                        "--task",
+                        "TASK-1",
+                        "--frame",
+                        "pr-1:f1",
+                        "--delta",
+                        "1",
+                        "--full-prompt-file",
+                        str(self.full),
+                        "--prompt-file",
+                        str(self.prompt),
+                    ]
+                )
+            )
+            self.assertEqual((reused["action"], reused["agent"]), ("reuse", child))
+            pending = self.state["tasks"][router.digest("target-a", "TASK-1")]
+            self.assertNotIn("pending", pending)
+
+    def test_cross_workspace_isolates_targets_parents_and_ignores_foreign_scope_matches(self):
+        with patch.dict(os.environ, {}, clear=True):
+            a = self.run_cmd("dispatch", session=self.parent, workspace="target-a")
+            b = self.run_cmd("dispatch", session=self.parent, workspace="target-b")
+            local = self.run_cmd("dispatch", session=self.parent, workspace="parent-ws")
+            other = self.run_cmd("dispatch", session=self.other_parent, workspace="target-a")
+            self.assertEqual(len({a["agent"], b["agent"], local["agent"], other["agent"]}), 4)
+
+            self.paseo.agents["foreign-copy"] = dict(
+                self.paseo.agents[a["agent"]], agentId="foreign-copy", workspaceId="parent-ws"
+            )
+            self.paseo.agents["other-copy"] = dict(
+                self.paseo.agents[a["agent"]], agentId="other-copy", workspaceId="target-b"
+            )
+            self.prompt.write_text("Delta on target-a", encoding="utf-8")
+            reused = self.run_cmd(
+                "dispatch",
+                "diff-review-agent",
+                "--delta",
+                "1",
+                "--full-prompt-file",
+                str(self.full),
+                session=self.parent,
+                workspace="target-a",
+            )
+            self.assertEqual((reused["action"], reused["agent"]), ("reuse", a["agent"]))
+
+    def test_cross_workspace_rejects_wrong_child_ownership_and_workspace(self):
+        with patch.dict(os.environ, {}, clear=True):
+            created = self.run_cmd("dispatch", session=self.parent, workspace="target-a")
+            child = created["agent"]
+            self.paseo.agents[child]["parentAgentId"] = self.other_parent
+            self.prompt.write_text("Should not reuse wrong parent", encoding="utf-8")
+            with self.assertRaisesRegex(router.Blocked, "fresh review requires"):
+                self.run_cmd(
+                    "dispatch", "diff-review-agent", "--delta", "1", session=self.parent, workspace="target-a"
+                )
+            self.paseo.agents[child]["parentAgentId"] = None
+            with self.assertRaisesRegex(router.Blocked, "fresh review requires"):
+                self.run_cmd(
+                    "dispatch", "diff-review-agent", "--delta", "1", session=self.parent, workspace="target-a"
+                )
+            self.paseo.agents[child]["parentAgentId"] = self.parent
+
+            self.paseo.create_override = lambda aid, args: {
+                "agentId": aid,
+                "workspaceId": "target-b",
+                "parentAgentId": self.parent,
+            }
+            with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+                self.run_cmd("dispatch", session=self.parent, workspace="target-a", task="TASK-2")
+            self.paseo.create_override = lambda aid, args: {
+                "agentId": aid,
+                "workspaceId": "target-a",
+                "parentAgentId": self.other_parent,
+            }
+            with self.assertRaisesRegex(router.Blocked, "parent mismatch"):
+                self.run_cmd("dispatch", session=self.parent, workspace="target-a", task="TASK-3")
+            self.paseo.create_override = None
+
+            next_id = f"agent-{len(self.paseo.agents) + 1}"
+            self.paseo.status_overrides[next_id] = dict(
+                status="idle",
+                snapshot=dict(
+                    id=next_id,
+                    provider="codex",
+                    model="model-review-a",
+                    parentAgentId=self.parent,
+                    workspaceId="parent-ws",
+                    archived=False,
+                ),
+            )
+            sends_before = len(self.paseo.steps("send_agent_prompt"))
+            with self.assertRaisesRegex(router.Blocked, "workspace mismatch"):
+                self.run_cmd("dispatch", session=self.parent, workspace="target-a", task="TASK-4")
+            self.assertEqual(len(self.paseo.steps("send_agent_prompt")), sends_before)
+
+    def test_cross_workspace_rejects_invalid_targets_and_parent_states(self):
+        bad_targets = [
+            ("missing", [dict(workspaceId="parent-ws", cwd="/parent")]),
+            (
+                "duplicate",
+                [
+                    dict(workspaceId="parent-ws", cwd="/parent"),
+                    dict(workspaceId="target-a", cwd="/a1"),
+                    dict(workspaceId="target-a", cwd="/a2"),
+                ],
+            ),
+            (
+                "archived",
+                [
+                    dict(workspaceId="parent-ws", cwd="/parent"),
+                    dict(workspaceId="target-a", cwd="/target-a", archivedAt=1),
+                ],
+            ),
+            (
+                "background",
+                [
+                    dict(workspaceId="parent-ws", cwd="/parent"),
+                    dict(workspaceId="target-a", cwd="/target-a", background=True),
+                ],
+            ),
+            (
+                "empty-cwd",
+                [
+                    dict(workspaceId="parent-ws", cwd="/parent"),
+                    dict(workspaceId="target-a", cwd="   "),
+                ],
+            ),
+            ("missing-parent-ws", [dict(workspaceId="target-a", cwd="/target-a")]),
+            (
+                "archived-parent-ws",
+                [
+                    dict(workspaceId="parent-ws", cwd="/parent", archived=True),
+                    dict(workspaceId="target-a", cwd="/target-a"),
+                ],
+            ),
+            (
+                "dup-parent-ws",
+                [
+                    dict(workspaceId="parent-ws", cwd="/p1"),
+                    dict(workspaceId="parent-ws", cwd="/p2"),
+                    dict(workspaceId="target-a", cwd="/target-a"),
+                ],
+            ),
+            (
+                "empty-parent-cwd",
+                [
+                    dict(workspaceId="parent-ws", cwd="   "),
+                    dict(workspaceId="target-a", cwd="/target-a"),
+                ],
+            ),
+        ]
+        for label, workspaces in bad_targets:
+            with self.subTest(target=label), patch.dict(os.environ, {}, clear=True):
+                self.paseo.workspaces = workspaces
+                with self.assertRaises(router.Blocked):
+                    self.run_cmd("dispatch", "--dry-run", session=self.parent, workspace="target-a")
+        self.paseo.workspaces = [
+            dict(workspaceId="parent-ws", cwd="/parent", background=True),
+            dict(workspaceId="target-a", cwd="/target-a", background=False),
+        ]
+        with patch.dict(os.environ, {}, clear=True):
+            bg_parent = self.run_cmd("dispatch", "--dry-run", session=self.parent, workspace="target-a")
+            self.assertEqual(bg_parent["action"], "create")
+        self.assertTrue(self.paseo.steps("list_workspaces")[-1]["includeBackground"])
+        self.paseo.workspaces[0]["background"] = False
+        self.paseo.workspace_has_more = True
+        with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(router.Blocked, "incomplete"):
+            self.run_cmd("dispatch", "--dry-run", session=self.parent, workspace="target-a")
+        self.paseo.workspace_has_more = False
+
+        missing = "99999999-9999-4999-8999-999999999999"
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(router.Blocked):
+            self.run_cmd("dispatch", session=missing, workspace="target-a")
+        with patch.dict(os.environ, {"PASEO_AGENT_ID": self.parent}, clear=True), \
+             self.assertRaisesRegex(router.Blocked, "conflicts"):
+            self.run_cmd("dispatch", session=self.other_parent, workspace="target-a")
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(router.Blocked):
+            self.run_cmd("dispatch", session="non-uuid", workspace="target-a")
+
+        self.paseo.extra_agents = [dict(self.paseo.agents[self.parent], workspaceId="target-a")]
+        with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(router.Blocked, "ambiguous"):
+            self.run_cmd("dispatch", session=self.parent, workspace="target-a")
+        self.paseo.extra_agents = []
+
+        orig = self.paseo.agents[self.parent].copy()
+        for label, change in (
+            ("empty-ws", {"workspaceId": " "}),
+            ("archived", {"archivedAt": "2026-01-01T00:00:00Z"}),
+            ("closed", {"status": "closed"}),
+            ("labeled-leaf", {"labels": {router.SCOPE: "child-scope"}}),
+        ):
+            with self.subTest(parent=label), patch.dict(os.environ, {}, clear=True):
+                self.paseo.agents[self.parent] = {**orig, **change}
+                with self.assertRaises(router.Blocked):
+                    self.run_cmd("dispatch", session=self.parent, workspace="target-a")
+        self.paseo.agents[self.parent] = orig
+
+        self.paseo.status_overrides[self.parent] = dict(
+            status="idle",
+            snapshot=dict(
+                id=self.parent, model="gemini-example-impl", workspaceId="target-a", archived=False
+            ),
+        )
+        with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(
+            router.Blocked, "workspace mismatch"
+        ):
+            self.run_cmd("dispatch", session=self.parent, workspace="target-a")
+        del self.paseo.status_overrides[self.parent]
+
+        self.state["workers"] = [self.parent]
+        with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(
+            router.Blocked, "leaf cannot delegate"
+        ):
+            self.run_cmd("dispatch", session=self.parent, workspace="target-a")
+        self.assertEqual(self.paseo.steps("create_agent"), [])
+        self.assertEqual(self.paseo.steps("send_agent_prompt"), [])
+
+    def test_non_reviewers_and_workspace_ops_cannot_cross_workspaces(self):
+        with patch.dict(os.environ, {}, clear=True):
+            for role in sorted(set(router.DEFAULT_ROUTES) - set(router.REVIEWER_ROLES)):
+                with self.subTest(role=role):
+                    with self.assertRaisesRegex(router.Blocked, "unavailable in requested workspace"):
+                        self.run_cmd(
+                            "dispatch", role, "--dry-run", session=self.parent, workspace="target-a", task="TASK-1"
+                        )
+                    with self.assertRaisesRegex(router.Blocked, "unavailable in requested workspace"):
+                        self.run_cmd(
+                            "recover", role, session=self.parent, workspace="target-a", task="TASK-1"
+                        )
+            with self.assertRaisesRegex(router.Blocked, "unavailable in requested workspace"):
+                self.run_cmd("select-profile", "reviewer", session=self.parent, workspace="target-a")
+            for argv in (
+                ["doctor", "--session", self.parent, "--workspace", "target-a"],
+                ["attach", self.other_parent, "--session", self.parent, "--workspace", "target-a"],
+            ):
+                with self.subTest(op=argv[0]), self.assertRaisesRegex(
+                    router.Blocked, "unavailable in requested workspace"
+                ):
+                    router.Router(self.paseo, self.state, lambda: None, self.now).run(
+                        cli.parser().parse_args(argv)
+                    )
+        self.assertEqual(self.paseo.steps("create_agent"), [])
+
+    def test_cross_workspace_subscription_and_recovery_revalidate_everything(self):
+        with patch.dict(os.environ, {}, clear=True):
+            pending = self.run_cmd(
+                "dispatch", "diff-review-agent", "--await-notify", session=self.parent, workspace="target-a"
+            )
+            self.assertEqual(pending["action"], "subscribe")
+            child = pending["agent"]
+            self.paseo.subscribed = True
+
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", session=self.other_parent, workspace="target-a")
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", session=self.parent, workspace="target-b")
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", session=self.parent, workspace="target-a", frame="other")
+
+            self.paseo.agents[self.parent]["status"] = "closed"
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", session=self.parent, workspace="target-a")
+            self.paseo.agents[self.parent]["status"] = "idle"
+
+            self.paseo.workspaces = [
+                dict(workspaceId="parent-ws", cwd="/parent", background=False),
+                dict(workspaceId="target-a", cwd="/target-a", background=True),
+            ]
+            with self.assertRaisesRegex(router.Blocked, "target workspace unavailable"):
+                self.run_cmd("recover", session=self.parent, workspace="target-a")
+            self.paseo.workspaces[1]["background"] = False
+
+            self.paseo.agents[child]["workspaceId"] = "target-b"
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", session=self.parent, workspace="target-a")
+            self.paseo.agents[child]["workspaceId"] = "target-a"
+
+            self.paseo.agents[child]["model"] = "wrong-model"
+            with self.assertRaisesRegex(router.Blocked, "model mismatch"):
+                self.run_cmd("recover", session=self.parent, workspace="target-a")
+            self.paseo.agents[child]["model"] = "model-review-a"
+
+            self.paseo.agents[child]["provider"] = "other-provider"
+            with self.assertRaisesRegex(router.Blocked, "provider mismatch"):
+                self.run_cmd("recover", session=self.parent, workspace="target-a")
+            self.paseo.agents[child]["provider"] = "codex"
+
+            routes_path = self.root / "routes.json"
+            routes_path.write_text('{"diff-review-agent":["Fallback Reviewer"]}', encoding="utf-8")
+            with self.assertRaisesRegex(router.Blocked, "no longer eligible"):
+                self.run_cmd("recover", session=self.parent, workspace="target-a")
+            routes_path.unlink()
+
+            self.assertEqual(self.paseo.steps("send_agent_prompt"), [])
+            sent = self.run_cmd("recover", session=self.parent, workspace="target-a")
+            self.assertEqual((sent["action"], sent["agent"]), ("create", child))
+            self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 1)
+
+            self.paseo.subscribed = False
+            self.prompt.write_text("Delta round awaiting notify", encoding="utf-8")
+            sub = self.run_cmd(
+                "dispatch",
+                "diff-review-agent",
+                "--await-notify",
+                "--delta",
+                "1",
+                "--full-prompt-file",
+                str(self.full),
+                session=self.parent,
+                workspace="target-a",
+            )
+            self.assertEqual((sub["action"], sub["agent"]), ("subscribe", child))
+            self.paseo.subscribed = True
+            self.paseo.agents[child]["model"] = "drifted"
+            with self.assertRaisesRegex(router.Blocked, "model mismatch"):
+                self.run_cmd(
+                    "recover",
+                    "diff-review-agent",
+                    "--delta",
+                    "1",
+                    "--full-prompt-file",
+                    str(self.full),
+                    session=self.parent,
+                    workspace="target-a",
+                )
+            self.paseo.agents[child]["model"] = "model-review-a"
+            resumed = self.run_cmd(
+                "recover",
+                "diff-review-agent",
+                "--delta",
+                "1",
+                "--full-prompt-file",
+                str(self.full),
+                session=self.parent,
+                workspace="target-a",
+            )
+            self.assertEqual((resumed["action"], resumed["agent"]), ("reuse", child))
+            self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 2)
+
+    def test_cross_workspace_create_recovery_confirmed_not_sent_and_note_profile_cache_miss(self):
+        self.paseo.add(
+            "UI Reviewer", "codex", "model-review-a", notes="paseo-flow: role=reviewer priority=1"
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            pending = self.run_cmd(
+                "dispatch",
+                "diff-review-agent",
+                "--await-notify",
+                session=self.parent,
+                workspace="target-a",
+                task="TASK-NOTE",
+            )
+            self.assertEqual(pending["profile"], "UI Reviewer")
+            for sess in self.state["sessions"].values():
+                sess.pop("profiles", None)
+            self.paseo.subscribed = True
+            sent = self.run_cmd(
+                "recover", "diff-review-agent", session=self.parent, workspace="target-a", task="TASK-NOTE"
+            )
+            self.assertEqual((sent["action"], sent["profile"]), ("create", "UI Reviewer"))
+
+            self.paseo.timeout = "create_agent"
+            with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+                self.run_cmd(
+                    "dispatch",
+                    "diff-review-agent",
+                    "--await-notify",
+                    session=self.parent,
+                    workspace="target-a",
+                    task="TASK-CREATE",
+                )
+            self.paseo.timeout = None
+            labels = self.paseo.steps("create_agent")[-1]["labels"]
+            self.paseo.agents["foreign-empty"] = dict(
+                agentId="foreign-empty",
+                workspaceId="parent-ws",
+                parentAgentId=self.parent,
+                labels=labels,
+                provider="codex",
+                model="model-review-a",
+                status="idle",
+                waitingOn=0,
+                lastUserMessageAt=None,
+            )
+            with self.assertRaisesRegex(router.Blocked, "one existing empty child"):
+                self.run_cmd(
+                    "recover", "diff-review-agent", session=self.parent, workspace="target-a", task="TASK-CREATE"
+                )
+            self.paseo.agents["target-empty"] = dict(
+                self.paseo.agents["foreign-empty"], agentId="target-empty", workspaceId="target-a"
+            )
+            recovered = self.run_cmd(
+                "recover", "diff-review-agent", session=self.parent, workspace="target-a", task="TASK-CREATE"
+            )
+            self.assertEqual((recovered["action"], recovered["agent"]), ("create", "target-empty"))
+
+            self.paseo.timeout = "send_agent_prompt"
+            with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+                self.run_cmd(
+                    "dispatch", "diff-review-agent", session=self.parent, workspace="target-a", task="TASK-SEND"
+                )
+            self.paseo.timeout = None
+            send_child = self.paseo.steps("send_agent_prompt")[-1]["agentId"]
+            self.paseo.agents[send_child]["model"] = "mutated"
+            with self.assertRaisesRegex(router.Blocked, "model mismatch"):
+                self.run_cmd(
+                    "dispatch",
+                    "diff-review-agent",
+                    "--confirmed-not-sent",
+                    session=self.parent,
+                    workspace="target-a",
+                    task="TASK-SEND",
+                )
+            self.paseo.agents[send_child]["model"] = "model-review-a"
+            retried = self.run_cmd(
+                "dispatch",
+                "diff-review-agent",
+                "--confirmed-not-sent",
+                session=self.parent,
+                workspace="target-a",
+                task="TASK-SEND",
+            )
+            self.assertEqual((retried["action"], retried["agent"]), ("create", send_child))
+
+    def test_cross_workspace_revalidates_caller_leaf_change_before_delivery(self):
+        with patch.dict(os.environ, {}, clear=True):
+            created = self.run_cmd("dispatch", session=self.parent, workspace="target-a")
+            child = created["agent"]
+            seen = []
+
+            def turn_parent_into_leaf(tool, args, res):
+                if tool == "get_agent_status" and args["agentId"] == child:
+                    seen.append(1)
+                    if len(seen) == 1:
+                        self.paseo.agents[self.parent]["labels"] = {router.SCOPE: "leaf-scope"}
+
+            self.prompt.write_text("Delta when parent becomes a leaf", encoding="utf-8")
+            self.paseo.hook = turn_parent_into_leaf
+            try:
+                with self.assertRaisesRegex(router.Blocked, "leaf cannot delegate"):
+                    self.run_cmd(
+                        "dispatch",
+                        "diff-review-agent",
+                        "--delta",
+                        "1",
+                        "--full-prompt-file",
+                        str(self.full),
+                        session=self.parent,
+                        workspace="target-a",
+                    )
+            finally:
+                self.paseo.hook = None
+            self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 1)
+
+    def test_advisor_does_not_get_new_reviewer_model_check(self):
+        with patch.dict(os.environ, {}, clear=True):
+            pending = self.run_cmd(
+                "dispatch", "advisor", "--await-notify", session=self.parent, workspace="parent-ws", task="ADV-1"
+            )
+            self.assertEqual(pending["action"], "subscribe")
+            child = pending["agent"]
+            task_pending = self.state["tasks"][router.digest("parent-ws", "ADV-1")]["pending"]
+            self.assertNotIn("expectedModel", task_pending)
+            self.assertNotIn("expectedProvider", task_pending)
+            self.paseo.subscribed = True
+            self.paseo.agents[child]["model"] = "other-model"
+            sent = self.run_cmd(
+                "recover", "advisor", session=self.parent, workspace="parent-ws", task="ADV-1"
+            )
+            self.assertEqual((sent["action"], sent["agent"]), ("create", child))
+
+
+if __name__ == "__main__":
+    unittest.main()

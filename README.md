@@ -1,2 +1,133 @@
-# paseo-flow
-Local agent routing for Paseo Desktop with verified ownership, concurrent delegation, and resumable reviews.
+# Paseo Flow
+
+A local CLI for delegating work from one [Paseo](https://paseo.sh) agent to another. Give a task a stable key, choose a role, and let Paseo Flow find an eligible profile, verify the parent and deliver the brief. Follow-up requests can reuse the same worker.
+
+**Experimental · macOS · Paseo Desktop 0.22.0 · Python 3.11+**
+An independent project. Requires a local Paseo daemon and the CLI shipped with the desktop app.
+
+```text
+Coordinator
+├── Implementer A ── Reader
+├── Implementer B ── Small Implementer
+└── Reviewer ─────── same reviewer for follow-up changes
+```
+
+Two implementers can dispatch their helpers concurrently. Each helper stays in its parent's workspace and task. Only the coordinator requests independent reviews.
+
+## Install
+
+```sh
+git clone https://github.com/eric1234463/paseo-flow.git
+cd paseo-flow
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+paseo-flow --help
+paseo --version
+```
+
+Install into an environment accessible to the agents that will run the commands. For example, use `pipx install .` if the agents share your user PATH. The package includes a small JavaScript bridge that runs through Paseo Desktop's helper. No separate Node installation is needed.
+
+## Try a read-only task
+
+1. Configure a profile named **Reader** in Paseo. Use read-only permissions. Its provider must be available and have a known usage source.
+2. Open a top-level agent in the target workspace. Run the following in that agent's shell. The preview queries local state without creating a worker or sending a brief.
+
+```sh
+: "${PASEO_AGENT_ID:?Run inside your Paseo coordinator}"
+: "${PASEO_WORKSPACE_ID:?Set the workspace ID from paseo workspace ls}"
+brief=$(mktemp)
+printf '%s\n' 'Read README.md and list the documented prerequisites. Do not edit files.' > "$brief"
+
+paseo-flow dispatch reader --workspace "$PASEO_WORKSPACE_ID" \
+  --task docs-lookup --prompt-file "$brief" --prepare-notify
+```
+
+3. Check the selected profile and action. To proceed, run the same command with `--await-notify` in place of `--prepare-notify`.
+
+```sh
+paseo-flow dispatch reader --workspace "$PASEO_WORKSPACE_ID" \
+  --task docs-lookup --prompt-file "$brief" --await-notify
+```
+
+4. If the result says `subscribe` and `sent: false`, ask the **same coordinator** to call its agent-scoped Paseo `subscribe_agent` tool with the returned child ID. Repeat the identical command. If the tool is unavailable, stop here. The router checks the subscription before sending.
+5. A successful `create` or `reuse` acknowledges delivery. Wait for the completion notification before relying on the result. An identical request returns `already-sent`. For a new question, change the brief and keep the task key. Remove the temporary file once delivery is settled.
+
+## Routing
+
+The default profile names are case-sensitive. Configure only the roles you need.
+
+| CLI role | First profile | Typical task |
+| --- | --- | --- |
+| `reader`, `Explore` | Reader | Find code or read documentation |
+| `implementer`, `implementation-agent` | Implementer | Develop and test one change |
+| `fast-implementer`, `complex-implementer` | Fast Implementer, Complex Implementer | Select an implementation tier |
+| `small-implementer` | Small Implementer | Make a bounded change without further delegation |
+| `reviewer`, `diff-review-agent` | Reviewer | Independently review a change |
+| `advisor`, `plan-check-agent` | Advisor | Evaluate a plan or decision |
+
+Set permissions in Paseo itself. The router checks names, provider availability and usage. A role description cannot enforce filesystem access.
+
+To use existing profile names, add an ordered list to `~/.config/paseo-flow/routes.json`. For example, map the reader role to two profiles you already have.
+
+```json
+{
+  "reader": ["Research", "Backup Research"]
+}
+```
+
+When automatic provider matching is insufficient, create `~/.config/paseo-flow/usage-sources.json`. Replace the placeholders with a provider/model pair and its actual usage source ID.
+
+```json
+{
+  "provider/model": ["source-id"]
+}
+```
+
+Unknown mappings and stale reports can block selection. Use `--refresh` after updating profiles. Use `--quota-failed PROFILE` only after a confirmed failure to continue with an eligible fallback.
+
+To override a role prompt, put a nonempty Markdown file in
+`~/.config/paseo-flow/roles/`, for example `Explore.md`. The filename must
+match the CLI role. The file replaces the bundled prompt for that role.
+Review these files before use. They supply instructions to new agents.
+
+### Concurrent helpers
+
+A verified first-level implementer receives a task prefix in its delivered brief. It can append a stable slug and request a reader, code exploration or a small implementation in the same workspace. The helper cannot delegate. Use separate files for parallel edits.
+
+Requests from different implementers can overlap. Each implementer's own requests queue. The router saves only the changes from that dispatch under a short journal lock. Coordinator operations wait for in-flight helper dispatches. No new flags are required.
+
+### Review changes
+
+Ask the coordinator to dispatch a reviewer with a stable review frame. Keep the same task and frame on follow-up changes, even after pushing a new commit.
+
+```sh
+paseo-flow dispatch reviewer --workspace "$PASEO_WORKSPACE_ID" \
+  --task feature-review --frame requirements-v1 \
+  --prompt-file full-review.md --await-notify
+
+paseo-flow dispatch reviewer --workspace "$PASEO_WORKSPACE_ID" \
+  --task feature-review --frame requirements-v1 --delta 1 \
+  --prompt-file changes.md --full-prompt-file full-review.md --await-notify
+```
+
+Follow the subscription steps for each request. Supply the original requirements and review range in the full brief so a replacement reviewer can start from scratch. Preview a delta first if the review must stay with a particular agent. For a cross-workspace review, specify the target workspace on the same daemon and keep the coordinator's own identity.
+
+### Recovery
+
+Run `paseo-flow doctor --workspace "$PASEO_WORKSPACE_ID"` from the coordinator. For a verified unsent subscription checkpoint, repeat the original awaited command or use `recover` with the same role, workspace, task and brief. If delivery is uncertain, inspect the child and timeline first. Use `--confirmed-not-sent` only when you have evidence the original request never reached it. Clearing receipts can cause duplicate work.
+
+## Local data and compatibility
+
+- The private journal under `~/.cache/paseo-flow` contains routing identities, profile metadata, usage snapshots and delivery receipts. Keep it local. Briefs are sent through Paseo to the configured provider and may appear in its history.
+- Run only in a trusted local account. Processes with access to that account can modify router files and environment variables. Parent checks help prevent accidental misrouting. They do not isolate hostile processes.
+- The transport uses the installed app's internal client and reads the local subscription database in read-only mode. App layout and database changes can break this integration. Remote daemons and other platforms have not been validated.
+- Use one router per task. Independent installations with separate journals cannot deduplicate each other's deliveries.
+
+## Development
+
+```sh
+python -m unittest discover -s tests
+```
+
+The tests use simulated Paseo responses and local files. They do not require a provider account. See [LICENSE](LICENSE) for the MIT terms.

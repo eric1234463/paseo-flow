@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+name = "paseo-flow"
+version = "0.1.0"
+description = "Local routing, delegation, and recovery CLI for Paseo agents."
+requires-python = ">=3.11"
+classifiers = [
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+paseo-flow = "paseo_flow.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["paseo_flow*"]
+
+[tool.setuptools.package-data]
+paseo_flow = ["*.cjs", "roles/*.md"]
+
+[project.urls]
+Repository = "https://github.com/eric1234463/paseo-flow"

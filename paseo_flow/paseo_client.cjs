@@ -1,0 +1,62 @@
+// Use the client shipped with the active Paseo CLI for settings missing from run.
+const path = require("node:path");
+const root = process.argv[2];
+const {createHostClient} = require(path.join(root, "client/dist/node/index.js"));
+const {readDaemonInstance} = require(path.join(root, "server/dist/server/server/daemon-instance.js"));
+const {isUnixOwnerEndpoint} = require(path.join(root, "server/dist/server/server/owner-ipc.js"));
+
+async function main({home, serverId, request}) {
+  const daemon = await readDaemonInstance(home);
+  if (!serverId || daemon?.serverId !== serverId || daemon.uid !== process.getuid() ||
+      !daemon.ownerEndpoint || !isUnixOwnerEndpoint(home, daemon.ownerEndpoint)) {
+    throw new Error("Local Paseo owner endpoint unavailable");
+  }
+  const host = daemon.ownerEndpoint;
+  const client = createHostClient(host, {
+    clientId: "paseo-flow-" + require("node:crypto").randomUUID(),
+    clientType: "cli",
+    connectTimeoutMs: 10000,
+    reconnect: {enabled: false},
+  });
+  try {
+    await client.connect();
+    if (request?.syncModel) {
+      const {agentId, caller, workspace, labels, model, thinking, previous} = request.syncModel;
+      const idle = async expected => {
+        const a = (await client.fetchAgent(agentId)).agent;
+        if (a?.id !== agentId || a.workspaceId !== workspace || a.provider !== "pi" ||
+            a.status !== "idle" || a.model !== expected || a.activeTurn || a.waitingOn !== 0 ||
+            a.pendingPermissions?.length !== 0 ||
+            (a.requiresAttention && a.attentionReason !== "finished") || a.archivedAt ||
+            a.labels?.["paseo.parent-agent-id"] !== caller ||
+            Object.entries(labels).some(([key, value]) => a.labels[key] !== value)) {
+          throw new Error("Resident changed before sync");
+        }
+        return a;
+      };
+      await idle(previous);
+      if (previous !== model) await client.setAgentModel(agentId, model);
+      const current = await idle(model);
+      if (thinking && current.thinkingOptionId !== thinking) {
+        await client.setAgentThinkingOption(agentId, thinking);
+      }
+      await idle(model);
+      return {agentId};
+    }
+    if (request) {
+      const agent = await client.createAgent(request);
+      return {agentId: agent.id};
+    }
+    const data = await client.getDaemonConfig();
+    return {profiles: data.config.agentProfiles};
+  } finally {
+    await client.close();
+  }
+}
+
+main(JSON.parse(require("node:fs").readFileSync(0, "utf8")))
+  .then(result => console.log(JSON.stringify(result)))
+  .catch(e => {
+    console.error(e.name);
+    process.exitCode = 1;
+  });
