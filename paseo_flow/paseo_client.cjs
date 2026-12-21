@@ -26,14 +26,21 @@ async function main({home, serverId, request, clientIdPrefix}) {
     if (request?.resumeCheck) {
       const {agentId, caller, workspace, labels} = request.resumeCheck;
       const a = (await client.fetchAgent(agentId)).agent;
+      if (!caller || caller === agentId || a?.labels?.["paseo.parent-agent-id"] !== caller) return false;
+      // Local CLI children can omit the server label. Verify the live caller on this owner endpoint.
+      if (Object.hasOwn(a.labels, "paseo.parent-server-id")) {
+        if (a.labels["paseo.parent-server-id"] !== serverId) return false;
+      } else {
+        const parent = (await client.fetchAgent(caller)).agent;
+        if (parent?.id !== caller || parent.workspaceId !== workspace || parent.archivedAt ||
+            !["running", "idle"].includes(parent.status)) return false;
+      }
       const handle = a?.persistence;
       // A closed record without persistence can start a blank provider session.
       // Never export a session handle, prompt or provider metadata.
       return a?.id === agentId && a.workspaceId === workspace && a.status === "closed" &&
         !a.archivedAt && !a.activeTurn && a.waitingOn === 0 && a.pendingPermissions?.length === 0 &&
         (!a.requiresAttention || a.attentionReason === "finished") &&
-        a.labels?.["paseo.parent-agent-id"] === caller &&
-        a.labels?.["paseo.parent-server-id"] === serverId &&
         Object.entries(labels).every(([key, value]) => a.labels[key] === value) &&
         handle?.provider === a.provider && typeof handle.sessionId === "string" &&
         handle.sessionId.trim().length > 0 && Boolean(handle.nativeHandle);

@@ -537,7 +537,7 @@ class ExtensionSeamTests(unittest.TestCase):
                 """exports.createHostClient = () => ({
   connect: async () => {},
   close: async () => {},
-  fetchAgent: async () => ({agent: JSON.parse(process.env.FAKE_AGENT)}),
+  fetchAgent: async id => ({agent: JSON.parse(id === "caller-1" ? process.env.FAKE_PARENT : process.env.FAKE_AGENT)}),
 });
 """,
                 encoding="utf-8",
@@ -576,11 +576,11 @@ class ExtensionSeamTests(unittest.TestCase):
                 }
             )
 
-            def check(agent_obj):
+            def check(agent_obj, parent=None):
                 proc = subprocess.run(
                     ["node", str(script), str(root)],
                     input=payload,
-                    env={**os.environ, "FAKE_AGENT": json.dumps(agent_obj)},
+                    env={**os.environ, "FAKE_AGENT": json.dumps(agent_obj), "FAKE_PARENT": json.dumps(parent)},
                     capture_output=True,
                     text=True,
                     check=True,
@@ -589,6 +589,13 @@ class ExtensionSeamTests(unittest.TestCase):
 
             self.assertIs(check(base), True)
             self.assertIs(check({**base, "requiresAttention": True, "attentionReason": "finished"}), True)
+            local = {**base, "labels": {"paseo.parent-agent-id": "caller-1", "x-scope": "s1"}}
+            parent = {"id": "caller-1", "workspaceId": "ws", "status": "running"}
+            self.assertIs(check(local, parent), True)
+            for invalid in [None, {"id": "other"}, {"workspaceId": "other"}, {"archivedAt": 1}, {"status": "closed"}]:
+                self.assertIs(check(local, {**parent, **invalid} if invalid else None), False)
+            for server in ["other", "", None]:
+                self.assertIs(check({**local, "labels": {**local["labels"], "paseo.parent-server-id": server}}, parent), False)
             bad_cases = [
                 ("missing-native-handle", {**base, "persistence": {**base["persistence"], "nativeHandle": None}}),
                 ("empty-session-id", {**base, "persistence": {**base["persistence"], "sessionId": "   "}}),
