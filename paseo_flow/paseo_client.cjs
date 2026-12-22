@@ -1,5 +1,6 @@
 // Use the client shipped with the active Paseo CLI for settings missing from run.
 const path = require("node:path");
+const {isDeepStrictEqual} = require("node:util");
 const root = process.argv[2];
 const {createHostClient} = require(path.join(root, "client/dist/node/index.js"));
 const {readDaemonInstance} = require(path.join(root, "server/dist/server/server/daemon-instance.js"));
@@ -10,19 +11,17 @@ class MutationExpired extends Error {}
 // Paseo 0.22.2 publishes sourced prompts as projected agent_message tool
 // rows. The enqueue acknowledgement and the user-message timestamp are
 // independent of that publication.
-async function deliveredTurn(client, serverId, proof) {
-  const {agentId, workspace, parentAgentId, sourceAgentId, messageId, tokenHash, issuedAtMs, requireActive} = proof;
-  if (!Number.isSafeInteger(issuedAtMs) || typeof requireActive !== "boolean" ||
-      typeof parentAgentId !== "string" || !parentAgentId) return null;
-  const page = await client.fetchAgentTimeline(agentId, {
-    direction: "tail", projection: "projected", limit: 64, wholeTurns: true,
-  });
-  if (page?.agentId !== agentId || page.projection !== "projected" || page.reset ||
-      page.staleCursor || page.gap || page.hasNewer || !Array.isArray(page.entries) ||
+function deliveredInput(page, serverId, proof) {
+  const {agentId, sourceAgentId, messageId, tokenHash, issuedAtMs} = proof;
+  if (page?.agentId !== agentId || page.projection !== "projected" || page.direction !== "tail" ||
+      page.reset !== false || page.staleCursor !== false || page.gap !== false || page.hasNewer !== false ||
+      !Array.isArray(page.entries) || page.entries.some(entry => !entry?.item) ||
       typeof page.epoch !== "string" || !page.epoch) return null;
   const inputs = page.entries.filter(({item}) => item?.type === "user_message" ||
-    (item?.type === "tool_call" && (item.name === "agent_message" ||
+    (item?.type === "tool_call" && (item.agentMessage ||
       /^paseo-(?:agent-message|system|change-request):/.test(item.callId))));
+  if (inputs.some(({seqStart}, index) => !Number.isSafeInteger(seqStart) || seqStart < 0 ||
+      (index > 0 && seqStart <= inputs[index - 1].seqStart))) return null;
   const latest = inputs.at(-1);
   const item = latest?.item;
   if (item?.type !== "tool_call" || item.name !== "agent_message" || item.status !== "completed" ||
@@ -30,7 +29,7 @@ async function deliveredTurn(client, serverId, proof) {
       item.agentMessage.sender?.id !== sourceAgentId ||
       (item.agentMessage.sender.serverId !== undefined && item.agentMessage.sender.serverId !== serverId) ||
       typeof item.agentMessage.text !== "string" || typeof latest.turnId !== "string" || !latest.turnId ||
-      !Number.isSafeInteger(latest.seqStart) || latest.seqStart < 0 ||
+      !Number.isSafeInteger(latest.seqEnd) || latest.seqEnd < latest.seqStart ||
       latest.seqStart < (page.activeSegmentStartSeq ?? 0) ||
       page.retirements?.some(({retireFromSeq, seq}) => latest.seqStart >= retireFromSeq && latest.seqStart < seq) ||
       !(Date.parse(latest.timestamp) >= issuedAtMs) ||
@@ -39,20 +38,53 @@ async function deliveredTurn(client, serverId, proof) {
   const matches = [...item.agentMessage.text.matchAll(/^Paseo Flow turn confirmation: ([0-9a-f]{32})$/gm)];
   if (matches.length !== 1 || require("node:crypto").createHash("sha256")
       .update(JSON.stringify([matches[0][1]])).digest("hex") !== tokenHash) return null;
-  // Recheck the live turn after reading history. A finished Implementer
-  // may receive its answer if that same input is still the latest one.
-  const agent = (await client.fetchAgent(agentId))?.agent;
+  return {
+    marker: {epoch: page.epoch, seq: latest.seqStart, turnId: latest.turnId},
+    seqEnd: latest.seqEnd,
+    timestamp: latest.timestamp,
+    sourceServerId: item.agentMessage.sender.serverId,
+    text: item.agentMessage.text,
+  };
+}
+
+function matchesDeliveryAgent(agent, serverId, proof, marker) {
+  const {agentId, workspace, parentAgentId, issuedAtMs, requireActive} = proof;
   if (agent?.id !== agentId || agent.workspaceId !== workspace || agent.archivedAt ||
       agent.labels?.["paseo.parent-agent-id"] !== parentAgentId ||
-      (agent.labels["paseo.parent-server-id"] !== undefined && agent.labels["paseo.parent-server-id"] !== serverId) ||
-      (page.agent?.id === agentId && page.agent.lastUserMessageAt !== agent.lastUserMessageAt)) return null;
+      (agent.labels["paseo.parent-server-id"] !== undefined &&
+       agent.labels["paseo.parent-server-id"] !== serverId)) return false;
   if (agent.activeTurn) {
-    if (agent.status !== "running" || agent.activeTurn.turnId !== latest.turnId ||
-        !(Date.parse(agent.activeTurn.startedAt) >= issuedAtMs)) return null;
-  } else if (requireActive || agent.status !== "idle" || agent.nextTurnPending) {
-    return null;
+    return agent.status === "running" && agent.activeTurn.turnId === marker.turnId &&
+      Date.parse(agent.activeTurn.startedAt) >= issuedAtMs;
   }
-  return {epoch: page.epoch, seq: latest.seqStart, turnId: latest.turnId};
+  // A finished Implementer may receive its answer if that same input is still the latest one.
+  return !requireActive && agent.status === "idle" && !agent.nextTurnPending;
+}
+
+async function deliveredTurn(client, serverId, proof) {
+  const {agentId, parentAgentId, issuedAtMs, requireActive} = proof;
+  if (!Number.isSafeInteger(issuedAtMs) || typeof requireActive !== "boolean" ||
+      typeof parentAgentId !== "string" || !parentAgentId) return null;
+  const tail = {direction: "tail", projection: "projected", limit: 64, wholeTurns: true};
+  const page = await client.fetchAgentTimeline(agentId, tail);
+  const input = deliveredInput(page, serverId, proof);
+  if (!input) return null;
+
+  const agent = (await client.fetchAgent(agentId))?.agent;
+  if (!matchesDeliveryAgent(agent, serverId, proof, input.marker) ||
+      (page.agent?.id === agentId && page.agent.lastUserMessageAt !== agent.lastUserMessageAt)) return null;
+
+  // A peer steer can add an input during fetchAgent without changing the turn
+  // ID or lastUserMessageAt. Make the final read a fresh projected tail.
+  const finalPage = await client.fetchAgentTimeline(agentId, tail);
+  const finalInput = deliveredInput(finalPage, serverId, proof);
+  if (!finalInput || !isDeepStrictEqual(input, finalInput)) return null;
+  const finalAgent = finalPage.agent;
+  if (!matchesDeliveryAgent(finalAgent, serverId, proof, finalInput.marker) ||
+      finalAgent.status !== agent.status || finalAgent.provider !== agent.provider ||
+      finalAgent.activeTurn?.startedAt !== agent.activeTurn?.startedAt ||
+      finalAgent.lastUserMessageAt !== agent.lastUserMessageAt) return null;
+  return finalInput.marker;
 }
 
 async function main({home, serverId, request, clientIdPrefix}) {

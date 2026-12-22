@@ -33,15 +33,22 @@ class DeliveredTurnTests(unittest.TestCase):
         (server / "owner-ipc.js").write_text("exports.isUnixOwnerEndpoint = () => true;")
         (client / "index.js").write_text("""
 const fixture = JSON.parse(process.env.FIXTURE);
+let page = fixture.page;
 exports.createHostClient = () => ({
     connect: async () => {},
     close: async () => {},
     fetchAgentTimeline: async (id, options) => {
         if (id !== fixture.agent.id || options.direction !== "tail" ||
             options.projection !== "projected" || !options.wholeTurns) throw Error("bad history request");
-        return fixture.page;
+        return structuredClone({agent: fixture.agent, ...page});
     },
-    fetchAgent: async () => ({agent: fixture.agent}),
+    fetchAgent: async () => {
+        await Promise.resolve();
+        // Delivery commits during the intervening snapshot RPC. A sourced
+        // steer adds a history row without changing the active turn or user timestamp.
+        if (fixture.afterFetchAgent) page = fixture.afterFetchAgent;
+        return {agent: structuredClone(fixture.agent)};
+    },
     sendAgentMessage: async (id, text, options) => {
         if (id !== fixture.agent.id || options.sourceAgentId !== fixture.source ||
             options.activeTurnBehavior !== "queue" || options.messageId !== fixture.messageId) {
@@ -78,11 +85,13 @@ exports.createHostClient = () => ({
             tokenHash=digest(TOKEN), issuedAtMs=1797901200000, requireActive=True,
         )
         self.marker = {"epoch": "history-1", "seq": 4, "turnId": "turn-4"}
+        self.after_fetch_agent = None
 
     def client(self, request, *, ack_id=MESSAGE):
         script = Path(__file__).resolve().parents[1] / "paseo_flow/paseo_client.cjs"
         fixture = {"page": self.page, "agent": self.agent, "source": SOURCE,
-                   "messageId": MESSAGE, "acknowledgementId": ack_id}
+                   "messageId": MESSAGE, "acknowledgementId": ack_id,
+                   "afterFetchAgent": self.after_fetch_agent}
         return subprocess.run(
             [self.node, str(script), str(self.root)], text=True, capture_output=True, timeout=10,
             env={**os.environ, "FIXTURE": json.dumps(fixture)},
@@ -129,6 +138,58 @@ exports.createHostClient = () => ({
         self.page["entries"].pop()
         self.page["retirements"] = [{"retireFromSeq": 4, "seq": 7}]
         self.assertIsNone(self.marker_for())
+
+    def test_peer_steer_during_snapshot_invalidates_the_original_input(self):
+        later = {
+            **self.entry, "seqStart": 5, "seqEnd": 6,
+            "item": {
+                **self.entry["item"], "callId": f"paseo-agent-message:{SOURCE}",
+                "agentMessage": {"event": "message", "sender": {"id": SOURCE}, "text": "Later input"},
+            },
+        }
+        self.after_fetch_agent = {**self.page, "entries": [self.entry, later]}
+        for require_active in (True, False):
+            with self.subTest(require_active=require_active):
+                self.assertIsNone(self.marker_for(requireActive=require_active))
+
+    def test_terminal_tool_output_during_snapshot_keeps_the_same_input(self):
+        later = {
+            **self.entry, "seqStart": 5, "seqEnd": 6,
+            "item": {
+                "type": "tool_call", "callId": "provider-call-5", "name": "agent_message",
+                "status": "completed", "detail": {"type": "plain_text", "text": "Tool output"},
+            },
+        }
+        self.after_fetch_agent = {**self.page, "entries": [self.entry, later]}
+        self.assertEqual(self.marker_for(), self.marker)
+
+    def test_final_history_must_confirm_the_exact_input_in_the_same_epoch(self):
+        item = {**self.entry["item"], "agentMessage": {
+            **self.entry["item"]["agentMessage"], "text": "Changed brief\n" + self.text,
+        }}
+        for changes in (
+            {"epoch": "replacement"},
+            {"agentId": SOURCE},
+            {"gap": True},
+            {"entries": []},
+            {"entries": [{**self.entry, "item": item}]},
+            {"entries": [self.entry, {**self.entry, "seqStart": 5, "seqEnd": 6}]},
+            {"entries": [{**self.entry, "turnId": "other-turn"}]},
+        ):
+            with self.subTest(changes=changes):
+                self.after_fetch_agent = {**self.page, **changes}
+                self.assertIsNone(self.marker_for())
+
+    def test_final_history_must_identify_the_same_participant_and_live_turn(self):
+        for snapshot in (
+            None,
+            {**self.agent, "workspaceId": "other"},
+            {**self.agent, "labels": {"paseo.parent-agent-id": RECIPIENT}},
+            {**self.agent, "activeTurn": {**self.agent["activeTurn"], "turnId": "other-turn"}},
+        ):
+            with self.subTest(snapshot=snapshot):
+                self.after_fetch_agent = {**self.page, "agent": snapshot}
+                self.assertIsNone(self.marker_for())
 
     def test_finished_turn_is_only_observable_for_remote_followup(self):
         self.agent.update(activeTurn=None, status="idle")

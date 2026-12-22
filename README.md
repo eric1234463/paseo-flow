@@ -275,6 +275,11 @@ worker's scoped `--await-notify --grant` command must verify actual delivery.
 The local client checks the exact message ID, source and confirmation in the
 latest canonical peer-message row of the worker's current turn. A later input,
 a later dispatch receipt, an unverifiable history, or expiry blocks the grant.
+The verifier reads the projected timeline again after fetching the live agent
+snapshot. It requires the same input and timeline epoch and checks the
+participant and turn in the final timeline response. A peer steer can leave
+both the active turn ID and user-message timestamp unchanged. Unrelated tool
+output leaves the input proof intact.
 Dispatch a fresh authorized brief for grants issued without a correlated
 message ID by an older release.
 
@@ -295,7 +300,9 @@ Paseo client for guarded creates, prompt sends, and each model or thinking
 change. The client rechecks it after connecting and immediately before each
 RPC. Paseo does not receive the deadline and may finish an accepted RPC or
 deliver an accepted queued prompt after the deadline. Consumption remains
-subject to verification and expiry. The router never polls or resends to
+subject to verification and expiry. The input check observes history through
+the daemon's final timeline read. The daemon can accept later input between
+that read and a subsequent mutation. The router never polls or resends to
 convert admission into delivery.
 
 ## Using the core from a local launcher
