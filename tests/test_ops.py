@@ -195,6 +195,10 @@ class Operations(unittest.TestCase):
         r.verify_child_parent.return_value = target
         sync()
         self.assertEqual(r.call.call_args.args[0], "sync_model")
+        self.assertNotIn("mutationDeadlineMs", r.call.call_args.kwargs)
+        ops.sync(r, args, self.caller, "child", {router.PROFILE: "Reader"}, snap,
+                 before_change=lambda: {"mutationDeadlineMs": 6000})
+        self.assertEqual(r.call.call_args.kwargs["mutationDeadlineMs"], 6000)
 
     def test_reviewer_recovery_rejects_other_frame_and_changed_parent(self):
         args = ["--frame", "A"]

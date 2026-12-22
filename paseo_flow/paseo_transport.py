@@ -11,9 +11,10 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 
 from .discovery import NOTE_PREFIX, sources_for
-from .router import DEFAULT_ACTIVE_TURN_BEHAVIOR, REQUEST, UUID_RE, config_dir, digest
+from .router import DEFAULT_ACTIVE_TURN_BEHAVIOR, REQUEST, UUID_RE, MutationExpired, config_dir, digest
 
 HERE = Path(__file__).resolve().parent
 # Keep existing positional cli_fn wrappers compatible without mutating os.environ.
@@ -241,10 +242,34 @@ def _call(name, *, config=None, **args):
             return cfg.client_fn(status, request)
         return _client(status, request, client_id_prefix=cfg.client_id_prefix)
 
+    def check_deadline():
+        if time.time() * 1000 >= deadline:
+            raise MutationExpired("lookup or delivered turn grant expired before mutation")
+
+    def mutate(request):
+        if deadline is not None:
+            check_deadline()
+        status = run_cli("status")
+        if deadline is not None:
+            check_deadline()
+            request = {**request, "mutationDeadlineMs": deadline}
+        result = run_client(status, request)
+        if (deadline is not None and isinstance(result, dict) and len(result) == 1
+                and result.get("mutationExpired") is True):
+            raise MutationExpired("lookup or delivered turn grant expired before mutation")
+        return result
+
+    deadline = None
+    if "mutationDeadlineMs" in args:
+        deadline = args.pop("mutationDeadlineMs")
+        if (name not in {"create_agent", "sync_model", "send_agent_prompt"}
+                or type(deadline) is not int or not 0 < deadline <= 2**53 - 1):
+            raise ValueError("invalid local mutation deadline")
+        check_deadline()
     if cfg.resume_check_op and name == cfg.resume_check_op:
         return run_client(run_cli("status"), {"resumeCheck": args})
     if name == "sync_model":
-        return run_client(run_cli("status"), {"syncModel": args})
+        return mutate({"syncModel": args})
     if name == "profile_settings":
         return run_client(run_cli("status"))["profiles"]
     if name in ("subscriptions", "is_subscribed"):
@@ -344,8 +369,20 @@ def _call(name, *, config=None, **args):
             if key in args.get("settings", {}):
                 request["providerOptions" if key == "features" else key] = args["settings"][key]
         request["idempotencyKey"] = request["labels"][cfg.request_label]
-        return run_client(run_cli("status"), request)
+        return mutate(request)
     if name == "send_agent_prompt":
+        if deadline is not None:
+            agent = args["agentId"]
+            caller = _caller_id(args.get("callerAgentId"), os.getenv("PASEO_AGENT_ID"), required=True)
+            behavior = args.get("activeTurnBehavior", DEFAULT_ACTIVE_TURN_BEHAVIOR)
+            if not isinstance(agent, str) or not UUID_RE.fullmatch(agent) or behavior not in {"steer", "queue"}:
+                raise ValueError("invalid turn-bound prompt target or behavior")
+            result = mutate({"sendPrompt": dict(agentId=agent, callerAgentId=caller,
+                                                prompt=args["prompt"], activeTurnBehavior=behavior)})
+            if (not isinstance(result, dict) or result.get("agentId") != agent
+                    or result.get("success") is not True or result.get("deliveryStatus") not in {"sent", "queued"}):
+                raise RuntimeError("Unverified Paseo send acknowledgement")
+            return {"success": True, "deliveryStatus": result["deliveryStatus"]}
         return _send(args, cli_fn=run_cli)
     raise RuntimeError("Unsupported Paseo operation")
 

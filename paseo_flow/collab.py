@@ -262,6 +262,11 @@ def check_turn_expiry(router, *issued_at):
         raise Blocked("lookup or delivered turn grant expired")
 
 
+def mutation_deadline(*issued_at):
+    """Trusted, absolute Unix deadline in the local client's clock units."""
+    return {"mutationDeadlineMs": int((min(issued_at) + TTL) * 1000)}
+
+
 def verify_pair(router, pair, alternate):
     workspace, root = pair["workspace"], pair["root"]
     _, agents = router._verify_caller(root, workspace, "collaboration root")

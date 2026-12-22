@@ -285,8 +285,12 @@ and a fresh root authorization is required for another lookup. While a lookup
 is active, ordinary resident deliveries may queue but cannot steer into the
 isolated read turn. A confirmed queue receipt for the same resident preserves
 the read binding while its original turn is current. An immediate delivery
-or a changed turn invalidates that binding. Expiry is checked after live
-verification and immediately before a dispatch or a lookup effect.
+or a changed turn invalidates that binding, including status inspection of
+that read turn. The launcher carries the absolute deadline into the local
+Paseo client for guarded creates, prompt sends, and each model or thinking
+change. The client rechecks it after connecting and immediately before each
+RPC. Paseo does not receive the deadline and may finish an accepted RPC or
+deliver an accepted queued prompt after the deadline.
 
 ## Using the core from a local launcher
 

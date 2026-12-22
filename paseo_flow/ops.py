@@ -230,8 +230,7 @@ def sync(router, args, caller, aid, labels, snap, *, policy=None, syncable_fn=No
         eligible.get(k) != target.get(k) for k in ("provider", "model", "thinkingOptionId")
     ):
         raise Blocked("model change blocked by eligibility or profile change")
-    if before_change is not None:
-        before_change()
+    mutation_options = (before_change() or {}) if before_change is not None else {}
     router.call(
         "sync_model",
         agentId=aid,
@@ -241,6 +240,7 @@ def sync(router, args, caller, aid, labels, snap, *, policy=None, syncable_fn=No
         model=model,
         thinking=thinking,
         previous=snap["model"],
+        **mutation_options,
     )
     updated = router.verify_child_parent(aid, caller, args.workspace, labels)
     if updated.get("model") != model or (thinking and updated.get("thinkingOptionId") != thinking):

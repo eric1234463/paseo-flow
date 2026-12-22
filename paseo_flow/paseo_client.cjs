@@ -5,7 +5,21 @@ const {createHostClient} = require(path.join(root, "client/dist/node/index.js"))
 const {readDaemonInstance} = require(path.join(root, "server/dist/server/server/daemon-instance.js"));
 const {isUnixOwnerEndpoint} = require(path.join(root, "server/dist/server/server/owner-ipc.js"));
 
+class MutationExpired extends Error {}
+
 async function main({home, serverId, request, clientIdPrefix}) {
+  const {mutationDeadlineMs, ...rpcRequest} = request ?? {};
+  if (mutationDeadlineMs !== undefined && (!Number.isSafeInteger(mutationDeadlineMs) || mutationDeadlineMs <= 0)) {
+    throw new Error("Invalid local mutation deadline");
+  }
+  let attempted = false;
+  const mutate = rpc => {
+    if (mutationDeadlineMs !== undefined && Date.now() >= mutationDeadlineMs) {
+      throw new MutationExpired();
+    }
+    attempted = true;
+    return rpc();
+  };
   const daemon = await readDaemonInstance(home);
   if (!serverId || daemon?.serverId !== serverId || daemon.uid !== process.getuid() ||
       !daemon.ownerEndpoint || !isUnixOwnerEndpoint(home, daemon.ownerEndpoint)) {
@@ -60,20 +74,35 @@ async function main({home, serverId, request, clientIdPrefix}) {
         return a;
       };
       await idle(previous);
-      if (previous !== model) await client.setAgentModel(agentId, model);
+      if (previous !== model) await mutate(() => client.setAgentModel(agentId, model));
       const current = await idle(model);
       if (thinking && current.thinkingOptionId !== thinking) {
-        await client.setAgentThinkingOption(agentId, thinking);
+        await mutate(() => client.setAgentThinkingOption(agentId, thinking));
       }
       await idle(model);
       return {agentId};
     }
+    if (request?.sendPrompt) {
+      if (mutationDeadlineMs === undefined) throw new Error("Missing prompt deadline");
+      const {agentId, callerAgentId, prompt, activeTurnBehavior} = request.sendPrompt;
+      const result = await mutate(() => client.sendAgentMessage(agentId, prompt, {
+        sourceAgentId: callerAgentId, activeTurnBehavior,
+      }));
+      if (!["sent", "queued"].includes(result?.deliveryStatus)) {
+        throw new Error("Unverified Paseo send acknowledgement");
+      }
+      return {agentId, success: true, deliveryStatus: result.deliveryStatus};
+    }
     if (request) {
-      const agent = await client.createAgent(request);
+      const agent = await mutate(() => client.createAgent(rpcRequest));
       return {agentId: agent.id};
     }
     const data = await client.getDaemonConfig();
     return {profiles: data.config.agentProfiles};
+  } catch (error) {
+    // A deadline after an earlier RPC is a partial sync, never an unsent operation.
+    if (error instanceof MutationExpired && !attempted) return {mutationExpired: true};
+    throw error;
   } finally {
     await client.close();
   }

@@ -74,6 +74,10 @@ class Blocked(Exception):
     """Safe diagnostic that can go directly in the compact summary."""
 
 
+class MutationExpired(Blocked):
+    """The transport rejected the deadline before attempting any mutation."""
+
+
 @dataclass(frozen=True)
 class ResidentPolicy:
     roles: frozenset[str]
@@ -1418,6 +1422,16 @@ class Router:
             if grant_at is not None:
                 collab.check_turn_expiry(self, grant_at)
 
+        def mutation_options():
+            return collab.mutation_deadline(grant_at) if grant_at is not None else {}
+
+        def restore_pending(previous_pending):
+            if previous_pending is None:
+                task.pop("pending", None)
+            else:
+                task["pending"] = previous_pending
+            self.persist()
+
         def persist_before_dispatch(previous_pending):
             self.persist()
             try:
@@ -1425,11 +1439,7 @@ class Router:
             except Blocked:
                 # The wire call was never attempted. Preserve the verified
                 # unsent checkpoint rather than manufacture an uncertain send.
-                if previous_pending is None:
-                    task.pop("pending", None)
-                else:
-                    task["pending"] = previous_pending
-                self.persist()
+                restore_pending(previous_pending)
                 raise
 
         check_turn_grant(verified_agents)
@@ -1744,9 +1754,11 @@ class Router:
                         "handoff": {"tool": "subscribe_agent", "agentId": choice["agent"]},
                     }
             if not creating and not resume and ops.syncable(args.role, choice["profile"], policy=p):
-                options = (
-                    {"before_change": lambda: check_turn_grant(self.agents(args.workspace))} if turn_bound else {}
-                )
+                def before_change():
+                    check_turn_grant(self.agents(args.workspace))
+                    return mutation_options()
+
+                options = {"before_change": before_change} if turn_bound else {}
                 changed = ops.sync(self, args, caller, choice["agent"], labels, current, policy=p, **options)
                 if changed:
                     subscribed = not args.await_notify or self.call(
@@ -1804,9 +1816,13 @@ class Router:
                     callerAgentId=caller,
                     prompt=brief,
                     activeTurnBehavior=behavior,
+                    **mutation_options(),
                 )
                 if not isinstance(sent, dict) or sent.get("success") is not True:
                     raise RuntimeError("missing send acknowledgement")
+            except MutationExpired:
+                restore_pending(previous_pending)
+                raise
             except (RuntimeError, KeyboardInterrupt):
                 self.session_state.pop("profiles", None)
                 self.persist()
@@ -2127,7 +2143,7 @@ class Router:
                 labels={p.scope_label: scope, p.profile_label: profile["name"], p.request_label: attempt},
                 callerAgentId=caller,
             )
-            result = self.call("create_agent", **create_args)
+            result = self.call("create_agent", **create_args, **mutation_options())
             agent = result.get("agentId") if isinstance(result, dict) else None
             if not isinstance(agent, str) or not agent:
                 raise RuntimeError("missing create acknowledgement")
@@ -2148,6 +2164,9 @@ class Router:
             ):
                 task["pending"]["launchRules"] = launch_proof(choice, launch_static, attempt)
                 self.persist()
+        except MutationExpired:
+            restore_pending(previous_pending)
+            raise
         except Blocked:
             self.session_state.pop("profiles", None)
             self.persist()
