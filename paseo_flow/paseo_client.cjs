@@ -7,6 +7,54 @@ const {isUnixOwnerEndpoint} = require(path.join(root, "server/dist/server/server
 
 class MutationExpired extends Error {}
 
+// Paseo 0.22.2 publishes sourced prompts as projected agent_message tool
+// rows. The enqueue acknowledgement and the user-message timestamp are
+// independent of that publication.
+async function deliveredTurn(client, serverId, proof) {
+  const {agentId, workspace, parentAgentId, sourceAgentId, messageId, tokenHash, issuedAtMs, requireActive} = proof;
+  if (!Number.isSafeInteger(issuedAtMs) || typeof requireActive !== "boolean" ||
+      typeof parentAgentId !== "string" || !parentAgentId) return null;
+  const page = await client.fetchAgentTimeline(agentId, {
+    direction: "tail", projection: "projected", limit: 64, wholeTurns: true,
+  });
+  if (page?.agentId !== agentId || page.projection !== "projected" || page.reset ||
+      page.staleCursor || page.gap || page.hasNewer || !Array.isArray(page.entries) ||
+      typeof page.epoch !== "string" || !page.epoch) return null;
+  const inputs = page.entries.filter(({item}) => item?.type === "user_message" ||
+    (item?.type === "tool_call" && (item.name === "agent_message" ||
+      /^paseo-(?:agent-message|system|change-request):/.test(item.callId))));
+  const latest = inputs.at(-1);
+  const item = latest?.item;
+  if (item?.type !== "tool_call" || item.name !== "agent_message" || item.status !== "completed" ||
+      item.callId !== `paseo-agent-message:${messageId}` || item.agentMessage?.event !== "message" ||
+      item.agentMessage.sender?.id !== sourceAgentId ||
+      (item.agentMessage.sender.serverId !== undefined && item.agentMessage.sender.serverId !== serverId) ||
+      typeof item.agentMessage.text !== "string" || typeof latest.turnId !== "string" || !latest.turnId ||
+      !Number.isSafeInteger(latest.seqStart) || latest.seqStart < 0 ||
+      latest.seqStart < (page.activeSegmentStartSeq ?? 0) ||
+      page.retirements?.some(({retireFromSeq, seq}) => latest.seqStart >= retireFromSeq && latest.seqStart < seq) ||
+      !(Date.parse(latest.timestamp) >= issuedAtMs) ||
+      inputs.slice(0, -1).some(entry => entry.turnId === latest.turnId ||
+        entry.item?.callId === item.callId)) return null;
+  const matches = [...item.agentMessage.text.matchAll(/^Paseo Flow turn confirmation: ([0-9a-f]{32})$/gm)];
+  if (matches.length !== 1 || require("node:crypto").createHash("sha256")
+      .update(JSON.stringify([matches[0][1]])).digest("hex") !== tokenHash) return null;
+  // Recheck the live turn after reading history. A finished Implementer
+  // may receive its answer if that same input is still the latest one.
+  const agent = (await client.fetchAgent(agentId))?.agent;
+  if (agent?.id !== agentId || agent.workspaceId !== workspace || agent.archivedAt ||
+      agent.labels?.["paseo.parent-agent-id"] !== parentAgentId ||
+      (agent.labels["paseo.parent-server-id"] !== undefined && agent.labels["paseo.parent-server-id"] !== serverId) ||
+      (page.agent?.id === agentId && page.agent.lastUserMessageAt !== agent.lastUserMessageAt)) return null;
+  if (agent.activeTurn) {
+    if (agent.status !== "running" || agent.activeTurn.turnId !== latest.turnId ||
+        !(Date.parse(agent.activeTurn.startedAt) >= issuedAtMs)) return null;
+  } else if (requireActive || agent.status !== "idle" || agent.nextTurnPending) {
+    return null;
+  }
+  return {epoch: page.epoch, seq: latest.seqStart, turnId: latest.turnId};
+}
+
 async function main({home, serverId, request, clientIdPrefix}) {
   const {mutationDeadlineMs, ...rpcRequest} = request ?? {};
   if (mutationDeadlineMs !== undefined && (!Number.isSafeInteger(mutationDeadlineMs) || mutationDeadlineMs <= 0)) {
@@ -37,6 +85,9 @@ async function main({home, serverId, request, clientIdPrefix}) {
   });
   try {
     await client.connect();
+    if (request?.verifyDeliveredTurn) {
+      return await deliveredTurn(client, serverId, request.verifyDeliveredTurn);
+    }
     if (request?.resumeCheck) {
       const {agentId, caller, workspace, labels} = request.resumeCheck;
       const a = (await client.fetchAgent(agentId)).agent;
@@ -84,12 +135,16 @@ async function main({home, serverId, request, clientIdPrefix}) {
     }
     if (request?.sendPrompt) {
       if (mutationDeadlineMs === undefined) throw new Error("Missing prompt deadline");
-      const {agentId, callerAgentId, prompt, activeTurnBehavior} = request.sendPrompt;
+      const {agentId, callerAgentId, prompt, activeTurnBehavior, messageId} = request.sendPrompt;
       const result = await mutate(() => client.sendAgentMessage(agentId, prompt, {
         sourceAgentId: callerAgentId, activeTurnBehavior,
+        ...(messageId ? {messageId} : {}),
       }));
       if (!["sent", "queued"].includes(result?.deliveryStatus)) {
         throw new Error("Unverified Paseo send acknowledgement");
+      }
+      if (messageId && result.messageId !== messageId) {
+        throw new Error("Unverified Paseo message identity");
       }
       return {agentId, success: true, deliveryStatus: result.deliveryStatus};
     }

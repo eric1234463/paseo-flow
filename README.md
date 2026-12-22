@@ -268,18 +268,22 @@ original dispatches.
 
 The default CLI keeps its existing roles and collaboration commands. A policy
 adapter can make additional depth-two roles turn-bound through `turn_bound_roles`
-and `subdelegation_roles`. The coordinator must deliver the first-level brief
-with `--await-notify --behavior queue`. An immediate send with a fresh message
-marker and a matching confirmation in Paseo's latest user message makes the
-token in that brief usable. The worker uses `--grant` with its normal scoped
-`--await-notify` dispatch. A later message, a later dispatch receipt, or expiry
-invalidates the token.
+and `subdelegation_roles`. The coordinator uses `--await-notify --behavior queue`
+for each first-level brief, including warm reuse. `deliveryStatus: queued`
+records admission only. `grantVerification: on-consumption` indicates that the
+worker's scoped `--await-notify --grant` command must verify actual delivery.
+The local client checks the exact message ID, source and confirmation in the
+latest canonical peer-message row of the worker's current turn. A later input,
+a later dispatch receipt, an unverifiable history, or expiry blocks the grant.
+Dispatch a fresh authorized brief for grants issued without a correlated
+message ID by an older release.
 
 Adapters with an existing resident policy can opt into one-shot resident read
 lookups through `lookup_scope_fn`. The coordinator binds the exact scope,
 workspace, task and two first-level identities. The resident receives a
-separate queued invitation and must claim the question under the new turn's
-receipt before retrieving evidence. The response carries evidence within the
+separate queued invitation and must claim the question under the verified new
+turn before retrieving evidence. Main can open the binding after the dispatch
+admission. Admission does not unlock the question. The response carries evidence within the
 existing task scope. The journal records delivery uncertainty before sending,
 and a fresh root authorization is required for another lookup. While a lookup
 is active, ordinary resident deliveries may queue but cannot steer into the
@@ -290,7 +294,9 @@ that read turn. The launcher carries the absolute deadline into the local
 Paseo client for guarded creates, prompt sends, and each model or thinking
 change. The client rechecks it after connecting and immediately before each
 RPC. Paseo does not receive the deadline and may finish an accepted RPC or
-deliver an accepted queued prompt after the deadline.
+deliver an accepted queued prompt after the deadline. Consumption remains
+subject to verification and expiry. The router never polls or resends to
+convert admission into delivery.
 
 ## Using the core from a local launcher
 

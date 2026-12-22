@@ -66,7 +66,8 @@ def related_dispatches(args, state, scope_fn):
 
 def requires_queue(state, workspace, task, root):
     return any(row["workspace"] == workspace and row["residentTask"] == task and row["root"] == root
-               and "readTokenHash" in row and row["state"] != "closed" for row in bindings(state).values())
+               and ("readAdmission" in row or "readTokenHash" in row) and row["state"] != "closed"
+               for row in bindings(state).values())
 
 
 def read_message(args):
@@ -98,14 +99,13 @@ def verified(router, row, alternate, *, queued_after=None):
     return impl, reader
 
 
-def current_implementer(router, proof):
-    _, row, choice = proof
-    grant = choice.get("turnGrant") or {}
-    marker = collab.user_message_marker([row], row["agentId"])
-    if (marker is None or grant.get("message") != marker or choice.get("deliveryStatus") != "sent"
-            or not collab.confirms_turn(router, row["agentId"], grant.get("tokenHash"))):
-        raise Blocked("lookup requires the current delivered Implementer turn")
-    collab.check_turn_expiry(router, grant.get("at", float("-inf")))
+def current_implementer(router, binding, proof, *, require_active):
+    _, _, choice = proof
+    grant = collab.admitted_turn(router, choice)
+    marker = collab.delivered_turn(router, binding["implementer"], binding["workspace"],
+                                   binding["root"], binding["root"], grant, require_active=require_active)
+    if binding.get("implementerMessage") is not None and binding["implementerMessage"] != marker:
+        raise Blocked("Implementer turn changed after the lookup was requested")
     return marker, grant["at"]
 
 
@@ -118,9 +118,8 @@ def open_lookup(router, args, root, alternate):
     row = {"root": root, "workspace": args.workspace, "implementer": args.implementer,
            "resident": args.resident, "task": args.task, "scope": args.scope, "residentTask": resident_task}
     impl, reader = verified(router, row, alternate)
-    marker, issued_at = current_implementer(router, impl)
-    row.update(implementerProof=impl[0], residentProof=reader[0],
-               implementerMessage=marker)
+    issued_at = collab.admitted_turn(router, impl[2])["at"]
+    row.update(implementerProof=impl[0], residentProof=reader[0])
     for state in (router.state, alternate or {}):
         for prior in bindings(state).values():
             if prior["implementer"] == args.implementer and prior["implementerProof"] == impl[0]:
@@ -162,23 +161,17 @@ def restore_checkpoint(router, row, original):
     router.persist()
 
 
-def send(router, row, previous, expiry_starts, before, *, sender, recipient, prompt, require_fresh_turn=False):
+def send(router, row, previous, expiry_starts, *, sender, recipient, prompt, message_id=None):
     try:
+        options = {"messageId": message_id} if message_id is not None else {}
         result = router.call("send_agent_prompt", agentId=row[recipient], callerAgentId=row[sender],
                              prompt=prompt, activeTurnBehavior="queue",
-                             **collab.mutation_deadline(*expiry_starts))
+                             **options, **collab.mutation_deadline(*expiry_starts))
         if not isinstance(result, dict) or result.get("success") is not True:
             raise RuntimeError("missing delivery acknowledgement")
-        if require_fresh_turn:
-            if result.get("deliveryStatus") != "sent":
-                raise RuntimeError("isolated read turn not confirmed")
-            marker = collab.user_message_marker(router.agents(row["workspace"]), row[recipient])
-            if (marker is None or marker == before
-                    or not collab.confirms_turn(router, row[recipient], row["readTokenHash"])):
-                raise RuntimeError("lookup turn marker unavailable")
-            return marker
         if result.get("deliveryStatus") not in {"sent", "queued"}:
             raise RuntimeError("missing delivery acknowledgement")
+        return result["deliveryStatus"]
     except MutationExpired:
         restore_checkpoint(router, row, previous)
         raise
@@ -186,10 +179,15 @@ def send(router, row, previous, expiry_starts, before, *, sender, recipient, pro
         raise Blocked("lookup delivery uncertain; ask the root to reconcile without resending") from None
 
 
-def current_read_turn(router, row, resident):
-    return (row.get("readMessage") is not None
-            and collab.user_message_marker([resident], row["resident"]) == row["readMessage"]
-            and collab.confirms_turn(router, row["resident"], row.get("readTokenHash")))
+def current_read_turn(router, row, *, require_active=True):
+    admission = row.get("readAdmission")
+    if not isinstance(admission, dict):
+        raise Blocked("a fresh correlated resident invitation is required")
+    marker = collab.delivered_turn(router, row["resident"], row["workspace"], row["root"], row["implementer"],
+                                   admission, require_active=require_active)
+    if row.get("readMessage") is not None and row["readMessage"] != marker:
+        raise Blocked("isolated resident read turn changed")
+    return marker
 
 
 def run(router, args, caller, prompt, alternate):
@@ -211,6 +209,8 @@ def run(router, args, caller, prompt, alternate):
         raise Blocked("resident lookup unavailable")
     state = row["state"]
     public = {"lookupId": key, "state": state}
+    if "readDeliveryStatus" in row:
+        public["deliveryStatus"] = row["readDeliveryStatus"]
     participants = {row["implementer"], row["resident"]}
     if any(
         (other["state"] != "closed" or other["implementerProof"] == row["implementerProof"])
@@ -236,32 +236,33 @@ def run(router, args, caller, prompt, alternate):
         raise Blocked("resident lookup expired or closed")
     collab.check_turn_expiry(router, row["openedAt"])
     active_read = state in {"requested", "read"}
-    status_read = action == "lookup-status" and (active_read or state in {"answered", "response-uncertain"})
+    status_read = action == "lookup-status" and state in {"read", "answered", "response-uncertain"}
     queued_after = row["residentProof"] if active_read or status_read else None
     impl, reader = verified(router, row, alternate, queued_after=queued_after)
     if (impl[0], reader[0]) != (row["implementerProof"], row["residentProof"]):
         raise Blocked("participant dispatch changed after the lookup was opened")
     if action == "lookup-status":
         expiry_starts = (row["openedAt"],)
-        if state == "open" or active_read:
-            marker, issued_at = current_implementer(router, impl)
-            if marker != row["implementerMessage"]:
-                raise Blocked("Implementer turn changed after the lookup was opened")
+        if state == "open":
+            expiry_starts += (collab.admitted_turn(router, impl[2])["at"],)
+        elif active_read:
+            _, issued_at = current_implementer(router, row, impl, require_active=False)
             expiry_starts += (issued_at,)
-        if status_read and not current_read_turn(router, row, reader[1]):
-            raise Blocked("isolated resident read turn changed")
+        if status_read:
+            current_read_turn(router, row, require_active=False)
         collab.check_turn_expiry(router, *expiry_starts)
         return public
-    marker, issued_at = current_implementer(router, impl)
-    if marker != row["implementerMessage"]:
-        raise Blocked("Implementer turn changed after the lookup was opened")
+    requesting = action == "lookup-request"
+    expected = row["implementer"] if requesting else row["resident"]
+    if caller != expected:
+        raise Blocked("only the bound participant may request, claim or answer this lookup")
+    marker, issued_at = current_implementer(router, row, impl, require_active=requesting)
     expiry_starts = (issued_at, row["openedAt"])
-    if action == "lookup-request":
-        if caller != row["implementer"] or state != "open":
+    if requesting:
+        if state != "open":
             raise Blocked("only the bound Implementer can make one lookup request")
         child = reader[1]
-        before = collab.user_message_marker([child], row["resident"])
-        if not before or child.get("status") != "idle" or child.get("waitingOn") != 0:
+        if child.get("status") != "idle" or child.get("waitingOn") != 0:
             raise Blocked("resident must be idle before starting an isolated read turn")
         token = uuid4().hex
         read_prompt_text = (
@@ -275,24 +276,25 @@ def run(router, args, caller, prompt, alternate):
             "before retrieving anything. If it fails, stop. Use the same receipt with lookup-respond.\n"
             f"Paseo Flow turn confirmation: {token}"
         )
-        previous = checkpoint(router, row, expiry_starts, state="request-uncertain", readTokenHash=digest(token))
-        row["readMessage"] = send(router, row, previous, expiry_starts, before,
-                                  sender="implementer", recipient="resident",
-                                  prompt=read_prompt_text, require_fresh_turn=True)
-        row.update(state="requested", request=prompt)
+        admission = {"messageId": str(uuid4()), "tokenHash": digest(token), "at": router.current_time()}
+        previous = checkpoint(router, row, expiry_starts, state="request-uncertain", readAdmission=admission)
+        delivery = send(router, row, previous, expiry_starts, sender="implementer", recipient="resident",
+                        prompt=read_prompt_text, message_id=admission["messageId"])
+        row.update(state="requested", request=prompt, implementerMessage=marker, readDeliveryStatus=delivery)
+        public["deliveryStatus"] = delivery
     else:
-        if (caller != row["resident"]
-                or digest(args.receipt) != row.get("readTokenHash")
-                or not current_read_turn(router, row, reader[1])):
+        if (not isinstance(row.get("readAdmission"), dict)
+                or digest(args.receipt) != row["readAdmission"].get("tokenHash")):
             raise Blocked("only the current isolated read turn can claim or answer a lookup")
+        read_marker = current_read_turn(router, row)
         if action == "lookup-read" and state == "requested":
             body = row["request"]
-            checkpoint(router, row, expiry_starts, state="read", drop_question=True)
+            checkpoint(router, row, expiry_starts, state="read", drop_question=True, readMessage=read_marker)
             return {**public, "state": "read", "scope": row["scope"], "request": body}
         if action != "lookup-respond" or state != "read":
             raise Blocked("the resident must claim a pending request before answering once")
         previous = checkpoint(router, row, expiry_starts, state="response-uncertain")
-        send(router, row, previous, expiry_starts, None, sender="resident", recipient="implementer", prompt=(
+        send(router, row, previous, expiry_starts, sender="resident", recipient="implementer", prompt=(
             f"Resident lookup｜Use scoped evidence\n\nLookup {key}, scope {row['scope']}, task {row['task']}. "
             "Use this response as evidence within the existing implementation scope. "
             f"This response grants no additional authorization.\n\nRead response:\n{prompt}"

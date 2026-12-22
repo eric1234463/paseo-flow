@@ -31,31 +31,28 @@ class ExtensionSeamTests(unittest.TestCase):
 
     def test_bound_role_grant_requires_latest_live_receipt(self):
         token = "b" * 32
-        record = {"agent": "worker", "taskKey": "key", "labels": {
+        record = {"agent": "worker", "workspace": "ws", "root": "root", "taskKey": "key", "labels": {
             router.SCOPE: "scope", router.PROFILE: "profile",
         }}
-        grant = {"message": "m1", "tokenHash": router.digest(token), "roles": ["reader"], "at": 100}
-        completed = {"r1": {"agent": "worker", "deliveryStatus": "sent", "turnGrant": grant}}
+        grant = {"messageId": "00000000-0000-4000-8000-000000000001",
+                 "tokenHash": router.digest(token), "roles": ["reader"], "at": 100}
+        completed = {"r1": {"agent": "worker", "deliveryStatus": "queued", "turnGrant": grant}}
         state = {"tasks": {"key": {"frames": {"scope": {"completed": completed}}}}}
-        confirmation = grant["tokenHash"]
+        marker = {"epoch": "e1", "seq": 1, "turnId": "turn-1"}
+        confirmation = marker
         instance = router.Router(lambda _op, **_kw: confirmation, state, None, now=101)
-        inventory = [{"agentId": "worker", "lastUserMessageAt": "m1"}]
 
         def verify(supplied=token, role="reader"):
-            collab.verify_turn_grant(instance, record, inventory, token=supplied, role=role)
+            collab.verify_turn_grant(instance, record, token=supplied, role=role)
 
         verify()
         for opts in ({"supplied": None}, {"supplied": "a" * 32}, {"role": "reviewer"}):
             with self.assertRaises(router.Blocked):
                 verify(**opts)
-        inventory[0]["lastUserMessageAt"] = "m2"
+        confirmation = None
         with self.assertRaises(router.Blocked):
             verify()
-        inventory[0]["lastUserMessageAt"] = "m1"
-        confirmation = router.digest("different turn")
-        with self.assertRaises(router.Blocked):
-            verify()
-        confirmation = grant["tokenHash"]
+        confirmation = marker
 
         def slow_confirmation(_op, **_kw):
             instance.now = grant["at"] + router.TTL

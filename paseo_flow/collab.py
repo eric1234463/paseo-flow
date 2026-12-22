@@ -1,5 +1,6 @@
 """Opt-in, journaled collaboration between two verified direct reports."""
 
+import math
 import os
 from pathlib import Path
 import re
@@ -220,39 +221,50 @@ def dispatch_receipt(router, agent, workspace, root, task, frame, roles, alterna
     return (proof, row, receipts[latest]) if details else proof
 
 
-def user_message_marker(inventory, agent):
-    rows = [row for row in inventory if row.get("agentId") == agent]
-    marker = rows[0].get("lastUserMessageAt") if len(rows) == 1 else None
-    return marker if isinstance(marker, str) and marker not in {"", "unknown"} else None
+def admitted_turn(router, choice):
+    grant = choice.get("turnGrant") or {}
+    if (choice.get("deliveryStatus") not in {"sent", "queued"}
+            or not exact_uuid(grant.get("messageId"))
+            or not isinstance(grant.get("tokenHash"), str) or not HEX64_RE.fullmatch(grant["tokenHash"])
+            or type(grant.get("at")) not in (int, float) or not math.isfinite(grant["at"])):
+        raise Blocked("a fresh correlated turn admission is required")
+    check_turn_expiry(router, grant["at"])
+    return grant
 
 
-def confirms_turn(router, agent, token_hash):
-    if not isinstance(token_hash, str) or not HEX64_RE.fullmatch(token_hash):
-        return False
+def delivered_turn(router, agent, workspace, parent, source, admission, *, require_active=True):
+    check_turn_expiry(router, admission["at"])
     try:
-        return router.call("latest_turn_confirmation", agentId=agent) == token_hash
+        marker = router.call(
+            "verify_delivered_turn", agentId=agent, workspace=workspace, parentAgentId=parent, sourceAgentId=source,
+            messageId=admission["messageId"], tokenHash=admission["tokenHash"],
+            issuedAtMs=int(admission["at"] * 1000), requireActive=require_active,
+        )
     except (Blocked, OSError, RuntimeError, ValueError):
-        return False
+        marker = None
+    check_turn_expiry(router, admission["at"])
+    if (not isinstance(marker, dict) or set(marker) != {"epoch", "seq", "turnId"}
+            or not all(isinstance(marker[k], str) and marker[k] for k in ("epoch", "turnId"))
+            or type(marker["seq"]) is not int or marker["seq"] < 0):
+        raise Blocked("the exact delivered turn could not be verified in Paseo")
+    return marker
 
 
-def verify_turn_grant(router, record, inventory, *, token, role):
-    """Only the latest actually sent turn can exercise an opt-in role grant."""
+def verify_turn_grant(router, record, *, token, role):
+    """A receipt only admits a grant candidate; verify its actual delivery."""
     frame = router.state["tasks"][record["taskKey"]]["frames"][record["labels"][router.policy.scope_label]]
     latest = next(reversed(frame["completed"].values()))
-    grant = latest.get("turnGrant") or {}
-    marker = user_message_marker(inventory, record["agent"])
+    grant = admitted_turn(router, latest)
     if (
-        latest.get("agent") != record["agent"] or latest.get("deliveryStatus") != "sent"
+        latest.get("agent") != record["agent"]
         or record["agent"] in _cancelled_ids(frame)
         or record["labels"][router.policy.profile_label] in frame.get("retired", ())
-        or marker is None or marker != grant.get("message")
         or role not in grant.get("roles", ())
         or not isinstance(token, str) or not PAIR_ID.fullmatch(token)
         or digest(token) != grant.get("tokenHash")
-        or not confirms_turn(router, record["agent"], grant.get("tokenHash"))
     ):
         raise Blocked("role requires the current delivered turn grant")
-    check_turn_expiry(router, grant.get("at", float("-inf")))
+    delivered_turn(router, record["agent"], record["workspace"], record["root"], record["root"], grant)
     return grant["at"]
 
 

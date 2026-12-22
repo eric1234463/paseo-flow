@@ -1406,7 +1406,7 @@ class Router:
         turn_bound = expected_delegated is not None and args.role in p.turn_bound_roles
         grant_at = None
 
-        def check_turn_grant(inventory):
+        def check_turn_grant():
             nonlocal grant_at
             if not turn_bound:
                 return
@@ -1415,7 +1415,7 @@ class Router:
             if not args.await_notify and cancel_subscription is None:
                 raise Blocked("turn-bound delegation requires --await-notify")
             grant_at = verify_turn_grant(
-                self, expected_delegated, inventory, token=getattr(args, "grant", None), role=args.role,
+                self, expected_delegated, token=getattr(args, "grant", None), role=args.role,
             )
 
         def check_grant_time():
@@ -1442,7 +1442,7 @@ class Router:
                 restore_pending(previous_pending)
                 raise
 
-        check_turn_grant(verified_agents)
+        check_turn_grant()
         session_input = (
             resident_cfg.session_id(args.session, caller)
             if is_resident and resident_cfg.session_id is not None
@@ -1599,7 +1599,7 @@ class Router:
                 self._require_delegated and self._delegated is None
             ):
                 raise Blocked("caller delegation state changed before delivery")
-            check_turn_grant(inventory)
+            check_turn_grant()
             if is_resident:
                 target = resident_cfg.find_candidate(
                     args, caller, inventory, frame, scope, excluded=cancelled
@@ -1755,7 +1755,7 @@ class Router:
                     }
             if not creating and not resume and ops.syncable(args.role, choice["profile"], policy=p):
                 def before_change():
-                    check_turn_grant(self.agents(args.workspace))
+                    check_turn_grant()
                     return mutation_options()
 
                 options = {"before_change": before_change} if turn_bound else {}
@@ -1785,7 +1785,7 @@ class Router:
                     ):
                         raise Blocked("caller delegation state changed before delivery")
             if turn_bound:
-                check_turn_grant(self.agents(args.workspace))
+                check_turn_grant()
             previous_pending = task.get("pending")
             task["pending"] = {
                 "stage": "send",
@@ -1805,10 +1805,13 @@ class Router:
                     "\n\nThis delivery carries a turn-bound grant for "
                     + ", ".join(sorted(p.turn_bound_roles))
                     + ". Use the same scoped dispatch and --await-notify protocol with --grant "
-                    + grant + ". A queued or superseded delivery cannot use this grant."
+                    + grant + ". The router verifies this exact active turn in Paseo before use."
                     + f"\nPaseo Flow turn confirmation: {grant}"
                 )
             issued_at = self.current_time() if grant else None
+            send_options = mutation_options()
+            if grant:
+                send_options = {"messageId": str(uuid4()), **collab.mutation_deadline(issued_at)}
             try:
                 sent = self.call(
                     "send_agent_prompt",
@@ -1816,9 +1819,10 @@ class Router:
                     callerAgentId=caller,
                     prompt=brief,
                     activeTurnBehavior=behavior,
-                    **mutation_options(),
+                    **send_options,
                 )
-                if not isinstance(sent, dict) or sent.get("success") is not True:
+                if (not isinstance(sent, dict) or sent.get("success") is not True
+                        or (grant and sent.get("deliveryStatus") not in ("sent", "queued"))):
                     raise RuntimeError("missing send acknowledgement")
             except MutationExpired:
                 restore_pending(previous_pending)
@@ -1833,18 +1837,10 @@ class Router:
                 choice["deliveryStatus"] = sent["deliveryStatus"]
             if isolated_resident and behavior == "queue" and choice.get("deliveryStatus") == "queued":
                 choice["activeTurnBehavior"] = behavior
-            if grant and choice.get("deliveryStatus") == "sent":
-                from .collab import confirms_turn, user_message_marker
-
-                try:
-                    marker = user_message_marker(self.agents(args.workspace), choice["agent"])
-                except (Blocked, OSError, RuntimeError, ValueError):
-                    marker = None
-                if (marker is not None and marker != verified_row.get("lastUserMessageAt")
-                        and confirms_turn(self, choice["agent"], digest(grant))
-                        and 0 <= self.current_time() - issued_at < TTL):
-                    choice["turnGrant"] = {"tokenHash": digest(grant), "message": marker,
-                                           "at": issued_at, "roles": sorted(p.turn_bound_roles)}
+            if grant:
+                choice["turnGrant"] = {"tokenHash": digest(grant), "messageId": send_options["messageId"],
+                                       "at": issued_at, "roles": sorted(p.turn_bound_roles)}
+                choice["grantVerification"] = "on-consumption"
             if creating and static_at_launch:
                 record["launchRules"] = proof
             self.complete(
@@ -2119,7 +2115,7 @@ class Router:
         if not caller:
             raise Blocked("real dispatch requires a verified caller agent")
         if turn_bound:
-            check_turn_grant(self.agents(args.workspace))
+            check_turn_grant()
         previous_pending = task.get("pending")
         task["pending"] = {
             "stage": "create",
