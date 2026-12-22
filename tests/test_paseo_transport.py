@@ -39,6 +39,24 @@ class Transport(unittest.TestCase):
             cli.assert_called_once_with("status")
             client.assert_called_once_with({}, {"verifyDeliveredTurn": proof}, client_id_prefix="paseo-flow-")
 
+    def test_invocation_checks_worker_and_limits_mutations_to_launch_owner(self):
+        invocation = {"workerPid": 20, "daemonPid": 10}
+        with patch.object(t, "_cli", return_value={"workerPid": 99}) as cli, patch.object(t, "_client") as client:
+            self.assertIsNone(t.call("verify_delivered_turn", invocation=invocation))
+            client.assert_not_called()
+            with t.scoped_environment({"PATH": "/usr/bin"}, origin=(20, 10)):
+                with self.assertRaisesRegex(RuntimeError, "worker changed before mutation"):
+                    t.call("sync_model")
+                client.assert_not_called()
+                cli.return_value = {"workerPid": 20}
+                t.call("sync_model", agentId=CALLER_A)
+                client.assert_called_once_with({"workerPid": 20}, {
+                    "expectedDaemonPid": 10, "syncModel": {"agentId": CALLER_A},
+                }, client_id_prefix="paseo-flow-")
+            client.reset_mock()
+            t.call("sync_model", agentId=CALLER_A)
+            self.assertNotIn("expectedDaemonPid", client.call_args.args[1])
+
     def test_dispatch_options(self):
         with patch.dict(os.environ, {}, clear=True), \
              patch.object(t, "_cli", side_effect=[[dict(workspaceId="ws", cwd="/repo")], {}]), \

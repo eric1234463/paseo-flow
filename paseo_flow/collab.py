@@ -232,21 +232,31 @@ def admitted_turn(router, choice):
     return grant
 
 
-def delivered_turn(router, agent, workspace, parent, source, admission, *, require_active=True):
+def delivered_turn(router, agent, workspace, parent, source, admission, *, require_active=True, invocation=None):
     check_turn_expiry(router, admission["at"])
     try:
         marker = router.call(
             "verify_delivered_turn", agentId=agent, workspace=workspace, parentAgentId=parent, sourceAgentId=source,
             messageId=admission["messageId"], tokenHash=admission["tokenHash"],
             issuedAtMs=int(admission["at"] * 1000), requireActive=require_active,
+            **({"invocation": invocation} if invocation is not None else {}),
         )
     except (Blocked, OSError, RuntimeError, ValueError):
         marker = None
     check_turn_expiry(router, admission["at"])
-    if (not isinstance(marker, dict) or set(marker) != {"epoch", "seq", "turnId"}
+    fields = {"epoch", "seq", "turnId"}
+    if invocation is not None:
+        fields.add("invocation")
+    if (not isinstance(marker, dict) or set(marker) != fields
             or not all(isinstance(marker[k], str) and marker[k] for k in ("epoch", "turnId"))
             or type(marker["seq"]) is not int or marker["seq"] < 0):
         raise Blocked("the exact delivered turn could not be verified in Paseo")
+    if invocation is not None:
+        call = marker["invocation"]
+        if (not isinstance(call, dict) or set(call) != {"callId", "seq"}
+                or not isinstance(call["callId"], str) or not call["callId"]
+                or type(call["seq"]) is not int or call["seq"] <= marker["seq"]):
+            raise Blocked("the exact current tool invocation could not be verified in Paseo")
     return marker
 
 
@@ -270,16 +280,19 @@ def _prove_grant_turn(router, record, grant):
 
 
 def verify_turn_grant(router, record, *, token, role):
-    """Normal CLI dispatch also requires possession of the supplied grant."""
+    """Verify possession and the exact current delivery for CLI dispatch."""
     grant = _turn_grant_candidate(router, record, role)
     if not isinstance(token, str) or not PAIR_ID.fullmatch(token) or digest(token) != grant["tokenHash"]:
         raise Blocked("role requires the current delivered turn grant")
     return _prove_grant_turn(router, record, grant)
 
 
-def verify_bridge_turn_grant(router, record, *, role):
-    """Verify the exact current admission through the trusted active history proof."""
-    return _prove_grant_turn(router, record, _turn_grant_candidate(router, record, role))
+def verify_invocation_grant(router, record, *, role, invocation):
+    grant = _turn_grant_candidate(router, record, role)
+    marker = delivered_turn(router, record["agent"], record["workspace"], record["root"], record["root"], grant,
+                            invocation=invocation)
+    binding = digest(grant["messageId"], marker["epoch"], marker["seq"], marker["turnId"])
+    return grant["at"], binding, marker["invocation"]
 
 
 def check_turn_expiry(router, *issued_at):

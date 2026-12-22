@@ -1,5 +1,6 @@
 """Local Paseo CLI transport. Keep prompt bodies and daemon output off stdout."""
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import datetime
@@ -19,6 +20,20 @@ from .router import DEFAULT_ACTIVE_TURN_BEHAVIOR, REQUEST, UUID_RE, MutationExpi
 HERE = Path(__file__).resolve().parent
 # Keep existing positional cli_fn wrappers compatible without mutating os.environ.
 _SEND_CALLER: ContextVar[str | None] = ContextVar("paseo_send_caller", default=None)
+_EXEC_ENV: ContextVar[dict | None] = ContextVar("paseo_exec_env", default=None)
+_EXEC_ORIGIN: ContextVar[tuple[int, int] | None] = ContextVar("paseo_exec_origin", default=None)
+
+
+@contextmanager
+def scoped_environment(env, *, origin):
+    """Use a fixed subprocess environment for an in-process entry point."""
+    token = _EXEC_ENV.set(dict(env))
+    origin_token = _EXEC_ORIGIN.set(origin)
+    try:
+        yield
+    finally:
+        _EXEC_ORIGIN.reset(origin_token)
+        _EXEC_ENV.reset(token)
 
 
 @dataclass(frozen=True)
@@ -60,7 +75,7 @@ def _run(argv, data=None, *, env=None):
             text=True,
             timeout=40,
             check=True,
-            env=env,
+            env=_EXEC_ENV.get() if env is None else env,
         )
         return json.loads(completed.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -86,7 +101,7 @@ def _cli(*args):
     argv = ["paseo", *args, "--json"]
     caller = _SEND_CALLER.get()
     if args[:1] == ("send",) and caller is not None:
-        env = dict(os.environ)
+        env = dict(_EXEC_ENV.get() or os.environ)
         env["PASEO_AGENT_ID"] = _caller_id(caller, env.get("PASEO_AGENT_ID"), required=True)
         return _run(argv, env=env)
     return _run(argv)
@@ -94,7 +109,8 @@ def _cli(*args):
 
 def _client(status, request=None, *, client_id_prefix="paseo-flow-"):
     # The native run command cannot carry systemPrompt or provider features.
-    binary = shutil.which("paseo")
+    env = _EXEC_ENV.get()
+    binary = shutil.which("paseo", path=env["PATH"]) if env is not None else shutil.which("paseo")
     if not binary:
         raise RuntimeError("Paseo CLI unavailable")
     resources = Path(binary).resolve().parent.parent
@@ -249,6 +265,12 @@ def _call(name, *, config=None, **args):
         if deadline is not None:
             check_deadline()
         status = run_cli("status")
+        origin = _EXEC_ORIGIN.get()
+        if origin is not None:
+            worker_pid, daemon_pid = origin
+            if status.get("workerPid") != worker_pid:
+                raise RuntimeError("Local Paseo worker changed before mutation")
+            request = {**request, "expectedDaemonPid": daemon_pid}
         if deadline is not None:
             check_deadline()
             request = {**request, "mutationDeadlineMs": deadline}
@@ -268,7 +290,11 @@ def _call(name, *, config=None, **args):
     if cfg.resume_check_op and name == cfg.resume_check_op:
         return run_client(run_cli("status"), {"resumeCheck": args})
     if name == "verify_delivered_turn":
-        return run_client(run_cli("status"), {"verifyDeliveredTurn": args})
+        status = run_cli("status")
+        invocation = args.get("invocation")
+        if invocation is not None and status.get("workerPid") != invocation["workerPid"]:
+            return None
+        return run_client(status, {"verifyDeliveredTurn": args})
     if name == "sync_model":
         return mutate({"syncModel": args})
     if name == "profile_settings":

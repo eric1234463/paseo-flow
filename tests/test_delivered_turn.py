@@ -28,7 +28,8 @@ class DeliveredTurnTests(unittest.TestCase):
         client.mkdir(parents=True)
         server.mkdir(parents=True)
         (server / "daemon-instance.js").write_text(
-            "exports.readDaemonInstance = async () => ({serverId:'srv', uid:process.getuid(), ownerEndpoint:'fixture'});"
+            "exports.readDaemonInstance = async () => ({serverId:'srv', uid:process.getuid(), ownerEndpoint:'fixture',"
+            " pid:JSON.parse(process.env.FIXTURE).daemonPid});"
         )
         (server / "owner-ipc.js").write_text("exports.isUnixOwnerEndpoint = () => true;")
         (client / "index.js").write_text("""
@@ -86,12 +87,13 @@ exports.createHostClient = () => ({
         )
         self.marker = {"epoch": "history-1", "seq": 4, "turnId": "turn-4"}
         self.after_fetch_agent = None
+        self.daemon_pid = 100
 
     def client(self, request, *, ack_id=MESSAGE):
         script = Path(__file__).resolve().parents[1] / "paseo_flow/paseo_client.cjs"
         fixture = {"page": self.page, "agent": self.agent, "source": SOURCE,
                    "messageId": MESSAGE, "acknowledgementId": ack_id,
-                   "afterFetchAgent": self.after_fetch_agent}
+                   "afterFetchAgent": self.after_fetch_agent, "daemonPid": self.daemon_pid}
         return subprocess.run(
             [self.node, str(script), str(self.root)], text=True, capture_output=True, timeout=10,
             env={**os.environ, "FIXTURE": json.dumps(fixture)},
@@ -108,6 +110,52 @@ exports.createHostClient = () => ({
             with self.subTest(provider=provider):
                 self.agent["provider"] = self.entry["provider"] = provider
                 self.assertEqual(self.marker_for(), self.marker)
+
+    def add_running_invocation(self, args, *, server="fixture", tool="dispatch"):
+        self.agent["provider"] = self.entry["provider"] = "codex"
+        row = {
+            **self.entry, "seqStart": 6, "seqEnd": 6, "sourceSeqRanges": [{"startSeq": 6, "endSeq": 6}],
+            "item": {
+                "type": "tool_call", "callId": "fixture-call", "name": f"{server}.{tool}", "status": "running",
+                "error": None, "mcp": {"server": server, "tool": tool},
+                "detail": {"type": "unknown", "input": args, "output": None},
+            },
+        }
+        self.page["entries"].append(row)
+        return row
+
+    def test_running_invocation_is_exact_and_current_on_both_reads(self):
+        arguments = {"workspace": "ws", "task": "task", "message": "synthetic", "role": "reader"}
+        call = self.add_running_invocation(arguments)
+        proof = {"server": "fixture", "tool": "dispatch", "args": arguments, "daemonPid": self.daemon_pid}
+        self.assertEqual(self.marker_for(invocation=proof), {
+            **self.marker, "invocation": {"callId": "fixture-call", "seq": 6},
+        })
+        for changes in (
+            {"server": "other"}, {"tool": "other"}, {"daemonPid": 101},
+            {"args": {**arguments, "message": "different"}}, {"args": {**arguments, "extra": True}},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(self.marker_for(invocation={**proof, **changes}))
+        self.assertIsNone(self.marker_for(invocation=proof, requireActive=False))
+
+        for late in (
+            None, {**call, "turnId": "old"}, {**call, "item": {**call["item"], "status": "completed"}},
+            {**call, "item": {**call["item"], "callId": "replacement"}},
+        ):
+            with self.subTest(late=late):
+                self.after_fetch_agent = {**self.page, "entries": [self.entry] + ([late] if late else [])}
+                self.assertIsNone(self.marker_for(invocation=proof))
+        self.after_fetch_agent = None
+        self.page["entries"].append({**call, "seqStart": 7, "seqEnd": 7,
+                                     "item": {**call["item"], "callId": "duplicate"}})
+        self.assertIsNone(self.marker_for(invocation=proof))
+        self.after_fetch_agent = {**self.page, "entries": [self.entry, call]}
+        self.assertIsNone(self.marker_for(invocation=proof))
+        self.page["entries"] = [self.entry]
+        self.assertEqual(self.marker_for(invocation=proof), {
+            **self.marker, "invocation": {"callId": "fixture-call", "seq": 6},
+        })
 
     def test_admission_and_legacy_user_logs_do_not_prove_delivery(self):
         self.page["entries"] = []

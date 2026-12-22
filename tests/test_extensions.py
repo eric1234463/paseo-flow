@@ -28,7 +28,8 @@ class ExtensionSeamTests(unittest.TestCase):
                 self.assertFalse(directory.exists())
 
     def test_in_memory_dispatch_rejects_prompt_file_overrides_at_entry(self):
-        policy = replace(router.DEFAULT_POLICY, turn_bound_roles=frozenset({"reader"}))
+        policy = replace(router.DEFAULT_POLICY, turn_bound_roles=frozenset({"reader"}),
+                         delegated_mcp=("fixture", "dispatch"))
         for flag in ("--prompt-file", "--full-prompt-file"):
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
                 args = cli.parser().parse_args([
@@ -38,10 +39,29 @@ class ExtensionSeamTests(unittest.TestCase):
                 directory = Path(tmp) / "cache"
                 with patch.dict(os.environ, {"PASEO_AGENT_ID": "00000000-0000-4000-8000-000000000001"}, clear=True):
                     result, code = router.entry(args, directory, cli.private_directory,
-                                                policy=policy, delegated_prompt="Synthetic fixture")
+                                                policy=policy, delegated_prompt="Synthetic fixture",
+                                                delegated_origin=(100, 200))
                 self.assertEqual(code, 1)
                 self.assertFalse(result["ok"])
                 self.assertFalse(directory.exists())
+
+    def test_in_memory_dispatch_has_no_identity_only_entry(self):
+        policy = replace(router.DEFAULT_POLICY, turn_bound_roles=frozenset({"reader"}),
+                         delegated_mcp=("fixture", "dispatch"))
+        args = cli.parser().parse_args([
+            "dispatch", "reader", "--workspace", "ws", "--task", "test", "--await-notify",
+        ])
+        env = {"PASEO_AGENT_ID": "00000000-0000-4000-8000-000000000001", "DASH_FLOW_READER_MCP": "1"}
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True),
+              patch.object(router, "_home_journals", side_effect=AssertionError("routing started"))):
+            for prompt, origin in (("Synthetic fixture", None), ("Synthetic fixture", "invalid"),
+                                   ("Synthetic fixture", (100, 100)), (None, (100, 200))):
+                with self.subTest(prompt=prompt, origin=origin):
+                    directory = Path(tmp) / "cache"
+                    result, code = router.entry(args, directory, cli.private_directory, policy=policy,
+                                                delegated_prompt=prompt, delegated_origin=origin)
+                    self.assertEqual((result["ok"], code), (False, 1))
+                    self.assertFalse(directory.exists())
 
     def test_read_lookup_commands_and_grant_flag_require_opt_in(self):
         lookup_args = ("collab", "lookup-status", "--workspace", "ws")
@@ -73,19 +93,14 @@ class ExtensionSeamTests(unittest.TestCase):
         def verify(supplied=token, role="reader"):
             collab.verify_turn_grant(instance, record, token=supplied, role=role)
 
-        verify()
         binding = router.digest(grant["messageId"], marker["epoch"], marker["seq"], marker["turnId"])
-        self.assertEqual(collab.verify_bridge_turn_grant(instance, record, role="reader"), (100, binding))
-        with self.assertRaises(router.Blocked):
-            collab.verify_bridge_turn_grant(instance, record, role="reviewer")
+        self.assertEqual(collab.verify_turn_grant(instance, record, token=token, role="reader"), (100, binding))
         for opts in ({"supplied": None}, {"supplied": "a" * 32}, {"role": "reviewer"}):
             with self.assertRaises(router.Blocked):
                 verify(**opts)
         confirmation = None
         with self.assertRaises(router.Blocked):
             verify()
-        with self.assertRaisesRegex(router.Blocked, "exact delivered turn"):
-            collab.verify_bridge_turn_grant(instance, record, role="reader")
         confirmation = marker
 
         def slow_confirmation(_op, **_kw):
@@ -100,8 +115,6 @@ class ExtensionSeamTests(unittest.TestCase):
         completed["r2"] = {"agent": "worker", "deliveryStatus": "queued"}
         with self.assertRaises(router.Blocked):
             verify()
-        with self.assertRaises(router.Blocked):
-            collab.verify_bridge_turn_grant(instance, record, role="reader")
 
     def test_custom_policy_and_note_prefix_leave_defaults_unchanged(self):
         before_scope = router.SCOPE

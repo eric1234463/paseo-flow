@@ -61,8 +61,25 @@ function matchesDeliveryAgent(agent, serverId, proof, marker) {
   return !requireActive && agent.status === "idle" && !agent.nextTurnPending;
 }
 
+function runningInvocation(page, input, invocation) {
+  const {server, tool, args} = invocation;
+  const running = page.entries.filter(({item, turnId}) =>
+    turnId === input.marker.turnId && item.type === "tool_call" && item.status === "running" &&
+    item.mcp?.server === server && item.mcp.tool === tool && isDeepStrictEqual(item.detail?.input, args));
+  if (running.length === 0) return undefined;
+  const row = running.length === 1 ? running[0] : null;
+  if (row?.provider !== "codex" || typeof row.item.callId !== "string" || !row.item.callId ||
+      row.item.detail?.type !== "unknown" || row.item.detail.output !== null || row.item.error !== null ||
+      !Number.isSafeInteger(row.seqStart) || row.seqStart <= input.seqEnd ||
+      !Number.isSafeInteger(row.seqEnd) || row.seqEnd < row.seqStart ||
+      !(Date.parse(row.timestamp) >= Date.parse(input.timestamp)) ||
+      page.retirements?.some(({retireFromSeq, seq}) => row.seqStart >= retireFromSeq && row.seqStart < seq) ||
+      page.entries.some(other => other !== row && other.item.callId === row.item.callId)) return null;
+  return {callId: row.item.callId, seq: row.seqStart};
+}
+
 async function deliveredTurn(client, serverId, proof) {
-  const {agentId, parentAgentId, issuedAtMs, requireActive} = proof;
+  const {agentId, parentAgentId, issuedAtMs, requireActive, invocation} = proof;
   if (!Number.isSafeInteger(issuedAtMs) || typeof requireActive !== "boolean" ||
       typeof parentAgentId !== "string" || !parentAgentId) return null;
   const tail = {direction: "tail", projection: "projected", limit: 64, wholeTurns: true};
@@ -84,11 +101,21 @@ async function deliveredTurn(client, serverId, proof) {
       finalAgent.status !== agent.status || finalAgent.provider !== agent.provider ||
       finalAgent.activeTurn?.startedAt !== agent.activeTurn?.startedAt ||
       finalAgent.lastUserMessageAt !== agent.lastUserMessageAt) return null;
+  if (invocation !== undefined) {
+    if (!requireActive || finalAgent.provider !== "codex") return null;
+    const initialCall = runningInvocation(page, input, invocation);
+    const finalCall = runningInvocation(finalPage, finalInput, invocation);
+    // Codex emits the started notification separately from the stdio call.
+    // A start may appear between the two reads. Observed ambiguity or a
+    // changed call must still fail closed.
+    if (initialCall === null || !finalCall || (initialCall && !isDeepStrictEqual(initialCall, finalCall))) return null;
+    return {...finalInput.marker, invocation: finalCall};
+  }
   return finalInput.marker;
 }
 
 async function main({home, serverId, request, clientIdPrefix}) {
-  const {mutationDeadlineMs, ...rpcRequest} = request ?? {};
+  const {mutationDeadlineMs, expectedDaemonPid, ...rpcRequest} = request ?? {};
   if (mutationDeadlineMs !== undefined && (!Number.isSafeInteger(mutationDeadlineMs) || mutationDeadlineMs <= 0)) {
     throw new Error("Invalid local mutation deadline");
   }
@@ -105,6 +132,13 @@ async function main({home, serverId, request, clientIdPrefix}) {
       !daemon.ownerEndpoint || !isUnixOwnerEndpoint(home, daemon.ownerEndpoint)) {
     throw new Error("Local Paseo owner endpoint unavailable");
   }
+  if (expectedDaemonPid !== undefined && (
+    !Number.isSafeInteger(expectedDaemonPid) || expectedDaemonPid <= 1 || expectedDaemonPid !== daemon.pid
+  )) throw new Error("Local Paseo owner changed before mutation");
+  const invocation = request?.verifyDeliveredTurn?.invocation;
+  if (invocation !== undefined && (
+    !Number.isSafeInteger(invocation?.daemonPid) || invocation.daemonPid <= 1 || invocation.daemonPid !== daemon.pid
+  )) return null;
   const host = daemon.ownerEndpoint;
   const prefix = typeof clientIdPrefix === "string" && /^[a-z0-9-]+$/.test(clientIdPrefix)
     ? clientIdPrefix
