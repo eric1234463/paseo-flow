@@ -264,6 +264,7 @@ class ExtensionSeamTests(unittest.TestCase):
             caller: dict(agentId=caller, workspaceId="ws", status="idle", labels={}, model="m")
         }
         sent = []
+        launches = []
 
         def fake(tool, **args):
             if tool == "list_profiles":
@@ -283,6 +284,7 @@ class ExtensionSeamTests(unittest.TestCase):
                     snapshot=dict(id=a["agentId"], model=a["model"], parentAgentId=a.get("parentAgentId")),
                 )
             if tool == "create_agent":
+                launches.append(args["settings"]["systemPrompt"])
                 aid = f"c-{len(agents)}"
                 agents[aid] = dict(
                     agentId=aid,
@@ -315,8 +317,9 @@ class ExtensionSeamTests(unittest.TestCase):
             )
             h_real.command = "dispatch"
             router.Router(fake, state, lambda: None, 1000, policy=policy).run(h_real)
-            self.assertIn(router.READ_ONLY, sent[-1])
-            self.assertIn("Return at most 8 lines", sent[-1])
+            self.assertIn(router.READ_ONLY, launches[-1])
+            self.assertIn("Return at most 8 lines", launches[-1])
+            self.assertEqual(sent[-1], "Brief body")
 
             self.assertTrue(ops.syncable("helper", "Reader", policy=policy))
             self.assertFalse(ops.syncable("Explore", "Reader", policy=policy))
@@ -336,13 +339,25 @@ class ExtensionSeamTests(unittest.TestCase):
             )
             i_real.command = "dispatch"
             router.Router(fake, state, lambda: None, 1000, policy=policy).run(i_real)
+            self.assertEqual(sent[-1].splitlines()[0], "Brief body")
+            self.assertIn(router.IMPLEMENTER_REPORTING_POLICY, launches[-1])
+            self.assertNotIn(router.IMPLEMENTER_REPORTING_POLICY, sent[-1])
             self.assertNotIn(router.LEAF, sent[-1])
-            self.assertIn("custom-flow dispatch", sent[-1])
+            self.assertIn("Allowed sub-roles: helper only", sent[-1])
+            self.assertIn("custom-flow dispatch", launches[-1])
+            self.assertNotIn("custom-flow dispatch", sent[-1])
 
     def test_entry_derives_transport_config_from_policy(self):
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
         fresh_usage = [{"sourceId": "p", "id": "p", "fetchedAt": now_iso, "stale": False, "report": {"status": "available", "windows": [{"id": "w", "usedPct": 1}]}}]
         closed_labels = {}
+
+        resident_permission = "Use read-only tools for this turn."
+
+        def split_guard(role, review, **context):
+            if role == "singleton":
+                return router.LEAF, resident_permission
+            return router.guard_parts(role, review, **context)
 
         resident = router.ResidentPolicy(
             roles=frozenset({"singleton"}),
@@ -355,6 +370,7 @@ class ExtensionSeamTests(unittest.TestCase):
             ),
             lock_name=lambda c, w, t: "singleton.lock",
             resume_check_op="custom_resume",
+            turn_prompt=lambda role: (f"Follow the {role} turn instructions.", None),
         )
         policy = router.Policy(
             routes={**router.DEFAULT_ROUTES, "singleton": ("Singleton",)},
@@ -370,6 +386,7 @@ class ExtensionSeamTests(unittest.TestCase):
             note_prefix="custom-flow:",
             title_prefix="custom-flow",
             resident=resident,
+            split_guard_fn=split_guard,
         )
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -381,6 +398,7 @@ class ExtensionSeamTests(unittest.TestCase):
         child = "00000000-0000-4000-8000-000000000002"
         created = {}
         client_calls = []
+        sent_prompts = []
 
         def fake_cli(*args):
             if args == ("status",):
@@ -402,6 +420,7 @@ class ExtensionSeamTests(unittest.TestCase):
                 status_val = "closed" if closed_labels else "idle"
                 return {"Id": child, "Status": status_val, "Provider": "p", "Model": "m", "Cwd": "/repo", "ParentAgentId": caller, "WorkspaceId": "ws"}
             if args[0] == "send":
+                sent_prompts.append(Path(args[args.index("--prompt-file") + 1]).read_text(encoding="utf-8"))
                 return {"agentId": args[1], "status": "queued"}
             raise AssertionError(args)
 
@@ -455,6 +474,37 @@ class ExtensionSeamTests(unittest.TestCase):
         self.assertEqual(
             client_calls[-1],
             ("custom-flow-", {"resumeCheck": {"agentId": child, "caller": caller, "workspace": "ws", "labels": closed_labels}}),
+        )
+        s_args.dry_run = False
+        headline = "TASK-42｜修復過期授權"
+        resident_brief = "---\nrevision: 1\n---\nKeep the original frame intact.\n"
+        prompt.write_text(f"{headline}\n{resident_brief}", encoding="utf-8")
+        with patch.object(router, "CONFIG_DIR", root), \
+             patch.object(paseo_transport, "_cli", side_effect=fake_cli), \
+             patch.object(paseo_transport, "_client", side_effect=fake_client), \
+             patch.dict(os.environ, {}, clear=True):
+            sent, code = router.entry(s_args, cache, cli.private_directory, policy=policy)
+        self.assertEqual(code, 0, sent)
+        self.assertEqual(sent["agent"], child)
+        self.assertEqual(
+            sent_prompts[-1],
+            f"{headline}\n\n{resident_permission}\n\n{router.LEAF}\n\n"
+            f"Follow the singleton turn instructions.\n\n{resident_brief}",
+        )
+        resident_permission = "Write only the specified record for this turn."
+        headline = "TASK-42｜更新指定紀錄"
+        prompt.write_text(f"{headline}\n{resident_brief}", encoding="utf-8")
+        with patch.object(router, "CONFIG_DIR", root), \
+             patch.object(paseo_transport, "_cli", side_effect=fake_cli), \
+             patch.object(paseo_transport, "_client", side_effect=fake_client), \
+             patch.dict(os.environ, {}, clear=True):
+            sent, code = router.entry(s_args, cache, cli.private_directory, policy=policy)
+        self.assertEqual(code, 0, sent)
+        self.assertEqual(sent["agent"], child)
+        self.assertEqual(
+            sent_prompts[-1],
+            f"{headline}\n\n{resident_permission}\n\n{router.LEAF}\n\n"
+            f"Follow the singleton turn instructions.\n\n{resident_brief}",
         )
 
     def test_role_prompt_and_path_callbacks_do_not_split_brain(self):

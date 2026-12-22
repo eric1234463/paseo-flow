@@ -59,6 +59,8 @@ class Operations(unittest.TestCase):
         self.paseo.subscribed = True
         self.assertEqual(self.route("reader", "--await-notify")["agent"], child)
         self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")], ["queue"])
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[0]["prompt"].splitlines()[0],
+                         "Original private brief")
 
     def test_confirmed_not_sent_keeps_original_queue_behavior(self):
         self.paseo.timeout = "send_agent_prompt"
@@ -79,7 +81,7 @@ class Operations(unittest.TestCase):
         self.assertEqual(self.recover()["agent"], child)
         self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")], ["queue"])
 
-    def test_recovered_implementation_brief_gets_reporting_policy_once(self):
+    def test_recovered_implementation_uses_verified_launch_rules(self):
         child = self.route("implementer", "--await-notify", "--behavior", "queue")["agent"]
         self.assertFalse(self.paseo.steps("send_agent_prompt"))
         self.paseo.subscribed = True
@@ -87,8 +89,23 @@ class Operations(unittest.TestCase):
         self.assertEqual(self.route("implementer")["action"], "already-sent")
         send, = self.paseo.steps("send_agent_prompt")
         self.assertEqual(send["activeTurnBehavior"], "queue")
-        self.assertEqual(send["prompt"].count("Implementer reporting policy:"), 1)
-        self.assertTrue(send["prompt"].endswith("Original private brief"))
+        self.assertEqual(send["prompt"].splitlines()[0], "Original private brief")
+        self.assertNotIn(router.IMPLEMENTER_REPORTING_POLICY, send["prompt"])
+        self.assertIn("authorized for this turn only", send["prompt"])
+        self.assertIn("launchRules", self.state["dispatchRecords"][child])
+
+    def test_recover_without_launch_proof_keeps_full_implementation_guard(self):
+        child = self.route("implementer", "--await-notify")["agent"]
+        pending = next(iter(self.state["tasks"].values()))["pending"]
+        del pending["launchRules"]
+        self.paseo.subscribed = True
+        self.assertEqual(self.recover("implementer")["agent"], child)
+        send, = self.paseo.steps("send_agent_prompt")
+        self.assertEqual(send["prompt"].splitlines()[0], "Original private brief")
+        self.assertIn("authorized for this turn only", send["prompt"])
+        self.assertIn("dispatch <role>", send["prompt"])
+        self.assertTrue(send["prompt"].endswith(router.IMPLEMENTER_REPORTING_POLICY))
+        self.assertNotIn("launchRules", self.state["dispatchRecords"][child])
 
     def test_uncertain_never_auto_send(self):
         self.paseo.timeout = "send_agent_prompt"
@@ -146,6 +163,8 @@ class Operations(unittest.TestCase):
         self.assertFalse(self.paseo.steps("send_agent_prompt"))
         self.paseo.subscribed = True
         self.assertEqual(self.recover("reader", "--behavior", "queue")["agent"], "child")
+        self.assertIn(router.READ_ONLY, self.paseo.steps("send_agent_prompt")[-1]["prompt"])
+        self.assertNotIn("launchRules", self.state["dispatchRecords"]["child"])
         self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")], ["queue"])
 
     def test_no_model_switch_when_busy_or_quota_blocked(self):

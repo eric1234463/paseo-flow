@@ -1,6 +1,7 @@
 """Routing policy and cross-workspace reviewer tests using in-memory fakes."""
 
 import contextlib
+from dataclasses import replace
 import io
 import json
 import os
@@ -122,14 +123,14 @@ class RoutingTests(unittest.TestCase):
             swap.start()
             self.addCleanup(swap.stop)
 
-    def route(self, role, *extra, command="dispatch", session=None, workspace="ws", task="task"):
+    def route(self, role, *extra, command="dispatch", session=None, workspace="ws", task="task", policy=None):
         if session is None:
             session = self.caller if command == "dispatch" else "s"
         flags = ["--workspace", workspace, "--task", task]
         if command in ("dispatch", "recover"):
             flags += ["--prompt-file", str(self.prompt)]
         args = cli.parser().parse_args([command, role, "--session", session, *flags, *extra])
-        return router.Router(self.paseo, self.state, lambda: None, self.now).run(args)
+        return router.Router(self.paseo, self.state, lambda: None, self.now, policy=policy).run(args)
 
     def select(self, role, *extra, **kwargs):
         return self.route(role, *extra, command="select-profile", **kwargs)
@@ -296,7 +297,9 @@ class RoutingTests(unittest.TestCase):
         self.paseo.add("Saved in UI", "pi", "vendor/alt-reader", notes="paseo-flow: role=reader priority=1")
         first = self.route("Explore")
         self.assertEqual(first["profile"], "Saved in UI")
-        self.assertEqual(self.paseo.steps("create_agent")[0]["settings"]["systemPrompt"], "Read role body")
+        launch = self.paseo.steps("create_agent")[0]["settings"]["systemPrompt"]
+        self.assertTrue(launch.startswith("Read role body\n\n"))
+        self.assertIn(router.READ_ONLY, launch)
         self.config.write_text("{}", encoding="utf-8")
         del next(iter(self.state["sessions"].values()))["profiles"]
         self.prompt.write_text("Follow-up in same scope", encoding="utf-8")
@@ -360,38 +363,209 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 1)
 
     def test_reporting_policy_for_implementation_variants_on_create_and_reuse(self):
+        reporting = router.IMPLEMENTER_REPORTING_POLICY
+        self.paseo.profiles["Implementer"]["systemPrompt"] = f"Profile guidance\n\n{reporting}"
         for role in ("implementer", "implementation-agent", "fast-implementer",
                      "small-implementer", "complex-implementer"):
             with self.subTest(role=role):
                 self.prompt.write_text("Implement the requested change.", encoding="utf-8")
                 first = self.route(role, task=role)
                 initial = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
-                self.assertEqual(initial.count("Implementer reporting policy:"), 1)
-                self.assertIn("required safety notifications take precedence", initial)
-                self.assertTrue(initial.endswith("Implement the requested change."))
+                self.assertEqual(initial.splitlines()[0], "Implement the requested change.")
+                launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
+                self.assertIn("Profile guidance", launch)
+                self.assertEqual(launch.count(reporting), 1)
+                self.assertIn("approve permission requests.", launch)
+                self.assertNotIn(reporting, initial)
+                if role in router.DELEGATING_IMPLEMENTERS:
+                    prefix = router.subtask_prefix("ws", role, first["agent"])
+                    self.assertIn(prefix, initial)
+                    self.assertIn(first["agent"], initial)
+                    self.assertNotIn(prefix, launch)
+                    self.assertIn("dispatch <role>", launch)
+                    self.assertNotIn("dispatch <role>", initial)
+                self.assertEqual(initial.count("Implement the requested change."), 1)
 
                 self.paseo.agents[first["agent"]]["status"] = "running"
-                self.prompt.write_text("User explicitly requests a progress report.", encoding="utf-8")
+                headline = "TASK-42｜修復重試"
+                body = "User explicitly requests a progress report.\n  Preserve this indentation.\n"
+                self.prompt.write_text(f"\n{headline}\n{body}", encoding="utf-8")
                 followup = self.route(role, task=role)
                 self.assertEqual((followup["action"], followup["agent"]), ("reuse", first["agent"]))
                 updated = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
-                self.assertEqual(updated.count("Implementer reporting policy:"), 1)
-                self.assertTrue(updated.endswith("User explicitly requests a progress report."))
+                self.assertNotIn(reporting, updated)
+                self.assertEqual(updated.splitlines()[0], headline)
+                self.assertEqual(updated.count(headline), 1)
+                self.assertTrue(updated.endswith(body))
+                self.assertNotIn(headline, json.dumps([followup, self.state], ensure_ascii=False))
 
-    def test_reporting_policy_does_not_change_read_only_briefs(self):
-        self.route("reader")
-        self.review(task="review")
-        for send in self.paseo.steps("send_agent_prompt"):
-            self.assertNotIn("Implementer reporting policy:", send["prompt"])
-            self.assertIn(router.READ_ONLY, send["prompt"])
+    def test_read_only_headlines_keep_the_role_guard_without_reporting_policy(self):
+        self.paseo.add("Advisor", "codex", "advisor-model")
+        for role in ("reader", "Explore", "reviewer", "diff-review-agent", "advisor", "plan-check-agent"):
+            with self.subTest(role=role):
+                flags = ("--frame", f"{role}-frame") if role in router.REVIEWS else ()
+                headline = f"TASK-42｜Brief for {role}"
+                body = "Verify the current assignment.\n  detail: keep indentation\n"
+                self.prompt.write_text(f"{headline}\n{body}", encoding="utf-8")
+                self.route(role, *flags, task=role)
+                launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
+                self.assertIn(router.LEAF, launch)
+                self.assertIn(router.READ_ONLY, launch)
+                self.assertNotIn(router.IMPLEMENTER_REPORTING_POLICY, launch)
+                sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+                self.assertEqual(sent, f"{headline}\n\n{body}")
 
     def test_reporting_policy_is_not_added_twice_to_the_same_brief(self):
         prompt = f"{router.IMPLEMENTER_REPORTING_POLICY}\n\nDo not change the supplied brief."
         self.prompt.write_text(prompt, encoding="utf-8")
         self.route("implementer")
         sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
-        self.assertEqual(sent.count(router.IMPLEMENTER_REPORTING_POLICY), 1)
-        self.assertTrue(sent.endswith(prompt))
+        launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
+        self.assertEqual(launch.count(router.IMPLEMENTER_REPORTING_POLICY), 1)
+        self.assertNotIn(router.IMPLEMENTER_REPORTING_POLICY, sent)
+        self.assertTrue(sent.endswith("Do not change the supplied brief."))
+
+    def test_launch_proof_is_bound_to_agent_and_static_guard_version(self):
+        static = f"{router.LEAF}\n\n{router.READ_ONLY}"
+
+        def split(role, review, *, workspace, task, caller, delegated, delegable):
+            return static, f"Scope for this turn: {caller}."
+
+        policy = replace(router.DEFAULT_POLICY, split_guard_fn=split)
+        first = self.route("reader", policy=policy)
+        self.assertEqual(self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"], static)
+        sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+        self.assertEqual(sent, f"Original private brief\n\nScope for this turn: {first['agent']}.")
+
+        self.prompt.write_text("Second read", encoding="utf-8")
+        second = self.route("reader", policy=policy)
+        other = self.route("reader", task="another", policy=policy)
+        self.assertEqual(second["agent"], first["agent"])
+        self.assertNotIn(router.READ_ONLY, self.paseo.steps("send_agent_prompt")[-2]["prompt"])
+
+        first_record = self.state["dispatchRecords"][first["agent"]]
+        original_proof = first_record["launchRules"]
+        first_record["launchRules"] = self.state["dispatchRecords"][other["agent"]]["launchRules"]
+        self.prompt.write_text("Third read", encoding="utf-8")
+        self.assertEqual(self.route("reader", policy=policy)["agent"], first["agent"])
+        self.assertIn(static, self.paseo.steps("send_agent_prompt")[-1]["prompt"])
+
+        first_record["launchRules"] = original_proof
+        static += "\n\nKeep the source payload private."
+        self.prompt.write_text("Fourth read", encoding="utf-8")
+        self.assertEqual(self.route("reader", policy=policy)["agent"], first["agent"])
+        self.assertIn(static, self.paseo.steps("send_agent_prompt")[-1]["prompt"])
+
+    def test_unsplit_callback_stays_per_turn_and_is_not_called_to_compose_launch(self):
+        calls = []
+
+        def legacy_guard(role, review, *, workspace, task, caller, delegated, delegable):
+            calls.append(caller)
+            return f"Legacy turn restriction for {caller}."
+
+        policy = replace(router.DEFAULT_POLICY, turn_guard_fn=legacy_guard)
+        first = self.route("implementer", policy=policy)
+        self.prompt.write_text("TASK-42｜Verify current assignment", encoding="utf-8")
+        second = self.route("implementer", policy=policy)
+        child = first["agent"]
+        self.assertEqual(second["agent"], child)
+        self.assertEqual(calls, [child, child])
+        launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
+        self.assertIn(router.IMPLEMENTER_REPORTING_POLICY, launch)
+        self.assertNotIn("Legacy turn restriction", launch)
+        for send in self.paseo.steps("send_agent_prompt"):
+            self.assertTrue(send["prompt"].endswith(f"Legacy turn restriction for {child}."))
+
+    def test_resident_aliases_reuse_launch_proof_without_reusing_turn_permissions(self):
+        roles = ("resident-reader", "resident-export", "resident-writer", "resident-audit")
+        permissions = dict(zip(roles, ("Read records.", "Export the report.",
+                                       "Update one record.", "Inspect the audit trail.")))
+        static = router.LEAF
+        profile = "Shared Resident"
+        self.paseo.add(profile, "codex", "resident-model")
+
+        def find_candidate(args, caller, agents, frame, scope, *, excluded):
+            matches = [
+                row for row in agents
+                if row.get("parentAgentId") == caller and row["agentId"] not in excluded
+                and row["labels"].get(router.SCOPE) == scope
+                and row["labels"].get(router.PROFILE) == profile
+            ]
+            return matches[0] if len(matches) == 1 else None
+
+        resident = router.ResidentPolicy(
+            roles=frozenset(roles), scope_role="resident", profile_name=profile,
+            normalize_task=lambda task: task, reject_non_resident_task=lambda task: None,
+            find_candidate=find_candidate, lock_name=lambda *args: "resident.lock",
+            turn_prompt=lambda role: (f"Role instructions for {role}.", None),
+        )
+        policy = replace(
+            router.DEFAULT_POLICY, routes=dict.fromkeys(roles, (profile,)), resident=resident,
+            split_guard_fn=lambda role, review, **context: (static, permissions[role]),
+        )
+        commands = cli.Parser().add_subparsers(dest="command", required=True)
+        router.add_commands(commands, policy=policy)
+
+        def dispatch(role, headline):
+            self.prompt.write_text(headline, encoding="utf-8")
+            args = commands.choices["dispatch"].parse_args(
+                [role, "--session", self.caller, "--workspace", "ws",
+                 "--task", "resident-task", "--prompt-file", str(self.prompt)]
+            )
+            args.command = "dispatch"
+            result = router.Router(self.paseo, self.state, lambda: None, self.now, policy=policy).run(args)
+            message = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+            return result, message
+
+        first, message = dispatch(roles[0], "Read the record")
+        self.assertEqual(message, f"Read the record\n\n{permissions[roles[0]]}\n\nRole instructions for {roles[0]}.")
+        child = first["agent"]
+        saved_record = self.state["dispatchRecords"][child].copy()
+        self.assertIn("launchRules", saved_record)
+        for role in roles[1:]:
+            with self.subTest(role=role):
+                followup, message = dispatch(role, f"Work as {role}")
+                self.assertEqual((followup["action"], followup["agent"]), ("reuse", child))
+                self.assertEqual(message, f"Work as {role}\n\n{permissions[role]}\n\nRole instructions for {role}.")
+                self.assertEqual(self.state["dispatchRecords"][child], saved_record)
+
+        static = f"{router.LEAF}\n\nApply the updated fixed rule."
+        _, message = dispatch(roles[2], "Verify the changed rule")
+        self.assertIn(static, message)
+        self.assertIn(permissions[roles[2]], message)
+        self.assertEqual(self.state["dispatchRecords"][child], saved_record)
+
+        static = router.LEAF
+        labels = self.paseo.agents[child]["labels"]
+        creation_attempt = labels[router.REQUEST]
+        labels[router.REQUEST] = "different-creation-attempt"
+        _, message = dispatch(roles[3], "Verify the changed creation identity")
+        self.assertIn(router.LEAF, message)
+        self.assertIn(permissions[roles[3]], message)
+
+        labels[router.REQUEST] = creation_attempt
+        self.state["dispatchRecords"][child]["launchRules"] = router.digest(
+            "launch-rules-v1", roles[0], labels[router.SCOPE], "ws", self.caller,
+            child, profile, creation_attempt, static,
+        )
+        _, message = dispatch(roles[1], "Verify a preexisting launch proof")
+        self.assertEqual(
+            message,
+            f"Verify a preexisting launch proof\n\n{permissions[roles[1]]}\n\nRole instructions for {roles[1]}.",
+        )
+        self.assertEqual(len(self.paseo.steps("create_agent")), 1)
+
+    def test_long_and_structured_headlines_keep_the_original_prompt(self):
+        for title in ("修" * 200, "    indented Markdown", "```yaml", "Structured frame"):
+            with self.subTest(title=title):
+                prompt = f"\n{title}\n  key: value\n\n"
+                self.prompt.write_text(prompt, encoding="utf-8")
+                self.route("reader")
+                sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+                headline = sent.splitlines()[0]
+                self.assertLessEqual(len(headline), 120)
+                self.assertEqual(headline, title.strip() if len(title) <= 120 else "修" * 119 + "…")
+                self.assertTrue(sent.endswith(prompt))
 
     def test_warm_reuse_is_scoped_and_does_not_refresh_profiles(self):
         first = self.route("reader")
@@ -423,6 +597,7 @@ class RoutingTests(unittest.TestCase):
         )
 
     def test_modes_and_role_override(self):
+        self.paseo.profiles["Reviewer"]["systemPrompt"] += f"\n\n{router.IMPLEMENTER_REPORTING_POLICY}"
         self.assertEqual(self.select("implementer")["mode"], "full-access")
         self.assertEqual(self.route("implementer")["mode"], "full-access")
         self.assertEqual(self.paseo.steps("create_agent")[0]["settings"]["modeId"], "full-access")
@@ -443,11 +618,11 @@ class RoutingTests(unittest.TestCase):
                 modeId="auto-review",
                 thinkingOptionId="high",
                 features={"fast_mode": True},
-                systemPrompt="Exact role body",
+                systemPrompt=f"default\n\nExact role body\n\n{router.LEAF}\n\n{router.READ_ONLY}",
             ),
         )
         self.assertNotIn("initialPrompt", launch)
-        self.assertIn("Use read-only tools", sent["prompt"])
+        self.assertNotIn(router.READ_ONLY, sent["prompt"])
         self.assertRegex(launch["labels"][router.REQUEST], r"^[0-9a-f]{64}$")
         self.assertNotIn("Original private brief", json.dumps(self.state))
 
@@ -472,12 +647,20 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.review("--dry-run")["profile"], "Reviewer")
 
         first = self.review()
-        self.prompt.write_text("Changed lines only", encoding="utf-8")
+        delta = "---\nrevision: 1\n---\nChanged lines only\n"
+        self.prompt.write_text(delta, encoding="utf-8")
         result = self.review("--delta", "1")
         self.assertEqual(result["agent"], first["agent"])
+        sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+        self.assertEqual(sent.splitlines()[0], "---")
+        self.assertTrue(sent.endswith(delta))
         self.paseo.agents[first["agent"]]["status"] = "closed"
         with self.assertRaisesRegex(router.Blocked, "--full-prompt-file"):
             self.review("--delta", "2", "--quota-failed", "Reviewer")
+        full_heading = "TASK-42｜Full review scope"
+        full_frame = "Frame: branch:frame-1\n  Review from the original revision.\n"
+        full = f"{full_heading}\n{full_frame}"
+        self.full.write_text(full, encoding="utf-8")
         fresh = self.review(
             "--delta",
             "2",
@@ -488,8 +671,9 @@ class RoutingTests(unittest.TestCase):
         )
         self.assertEqual(fresh["profile"], "Fallback Reviewer")
         self.assertNotIn("initialPrompt", self.paseo.steps("create_agent")[-1])
-        self.assertIn("Full review scope", self.paseo.steps("send_agent_prompt")[-1]["prompt"])
-        self.assertNotIn("Changed lines only", self.paseo.steps("send_agent_prompt")[-1]["prompt"])
+        sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+        self.assertEqual(sent, f"{full_heading}\n\n{full_frame}")
+        self.assertNotIn("Changed lines only", sent)
 
         self.assertEqual(self.review("--frame", "branch:frame-2")["action"], "create")
 
@@ -1284,7 +1468,8 @@ class CrossWorkspaceReviewerTests(unittest.TestCase):
                     self.assertNotIn("initialPrompt", create_call)
                     send_call = self.paseo.steps("send_agent_prompt")[-1]
                     self.assertEqual(send_call["agentId"], created["agent"])
-                    self.assertIn(router.READ_ONLY, send_call["prompt"])
+                    self.assertIn(router.READ_ONLY, create_call["settings"]["systemPrompt"])
+                    self.assertNotIn(router.READ_ONLY, send_call["prompt"])
                     self.assertEqual(self.paseo.agents[created["agent"]]["workspaceId"], ws)
                     self.assertEqual(self.paseo.agents[created["agent"]]["parentAgentId"], self.parent)
 

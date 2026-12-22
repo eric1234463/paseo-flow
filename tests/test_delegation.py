@@ -257,9 +257,8 @@ class TwoLevelDelegationTests(unittest.TestCase):
                     sub_id = created["agent"]
                     self.assertEqual(created["action"], "create")
                     self.assertEqual(self.paseo.agents[sub_id]["parentAgentId"], impl)
-                    self.assertTrue(
-                        self.paseo.steps("send_agent_prompt")[-1]["prompt"].startswith(router.LEAF)
-                    )
+                    self.assertEqual(self.paseo.steps("send_agent_prompt")[-1]["prompt"], f"First {sub_role}")
+                    self.assertIn(router.LEAF, self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"])
                     rec = self.state["dispatchRecords"][sub_id]
                     self.assertEqual(
                         (rec["depth"], rec["root"], rec["role"], rec["task"]),
@@ -984,7 +983,7 @@ class TwoLevelDelegationTests(unittest.TestCase):
         unrec_reuse = self.run_cmd("implementer", session=self.root, task="TASK-MANUAL-2")
         self.assertEqual((unrec_reuse["action"], unrec_reuse["agent"]), ("reuse", unrecorded_id))
         unrec_sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
-        self.assertTrue(unrec_sent.startswith(router.LEAF))
+        self.assertTrue(unrec_sent.startswith(f"Unrecorded follow-up\n\n{router.LEAF}"))
         self.assertNotIn("Bounded two-level delegation", unrec_sent)
         self.assertNotIn(unrecorded_id, self.state.get("dispatchRecords", {}))
         with self.assertRaisesRegex(router.Blocked, "leaf cannot delegate"):
@@ -1025,7 +1024,7 @@ class TwoLevelDelegationTests(unittest.TestCase):
         amb_reuse = self.run_cmd("implementer", session=self.root, task="TASK-CAP")
         self.assertEqual((amb_reuse["action"], amb_reuse["agent"]), ("reuse", impl))
         amb_sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
-        self.assertTrue(amb_sent.startswith(router.LEAF))
+        self.assertTrue(amb_sent.startswith(f"Ambiguous follow-up\n\n{router.LEAF}"))
         self.assertNotIn(prefix, amb_sent)
         with self.assertRaisesRegex(router.Blocked, "ambiguous"):
             self.run_cmd("reader", session=impl, task=f"{prefix}r1", prompt_file=self.sub_prompt)

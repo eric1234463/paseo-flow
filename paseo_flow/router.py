@@ -47,6 +47,7 @@ DELEGATING_IMPLEMENTERS = frozenset({
     "complex-implementer",
 })
 IMPLEMENTER_ROLES = DELEGATING_IMPLEMENTERS | {"small-implementer"}
+HEADLINE_LIMIT = 120
 IMPLEMENTER_REPORTING_POLICY = (
     "Implementer reporting policy: Work independently. Do not send routine progress updates, "
     "acknowledgements, or notices about failures you can resolve. Escalate only when you need a "
@@ -119,6 +120,7 @@ class Policy:
     resident: ResidentPolicy | None = None
     resident_doctor: object = None
     legacy_tier_scope: str | None = None
+    split_guard_fn: object = None
 
 
 DEFAULT_POLICY = Policy(
@@ -498,48 +500,122 @@ def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegate
     return guard
 
 
+def guard_parts(role, review, *, workspace=None, task=None, caller=None, delegated=False,
+                delegable=False, policy=None, for_launch=False):
+    p = policy or DEFAULT_POLICY
+    context = dict(workspace=workspace, task=task, caller=caller,
+                   delegated=delegated, delegable=delegable)
+    reporting = IMPLEMENTER_REPORTING_POLICY if role in IMPLEMENTER_ROLES | p.delegating_implementers else ""
+    if p.split_guard_fn is not None:
+        parts = p.split_guard_fn(role, review, **context)
+        if (
+            not isinstance(parts, tuple) or len(parts) != 2
+            or not all(isinstance(part, str) for part in parts)
+        ):
+            raise Blocked("invalid split guard")
+        static, dynamic = parts
+    elif p.turn_guard_fn is not None:
+        static = "Do not approve permission requests."
+        dynamic = "" if for_launch else p.turn_guard_fn(role, review, **context)
+    else:
+        static, dynamic = LEAF, ""
+        if role in p.delegating_implementers:
+            static = (
+                "Do not approve permission requests. Execute inline unless the current delivered "
+                "brief explicitly authorizes bounded delegation for this turn. Prior briefs and "
+                "previews do not grant authorization. Only first-level implementers may delegate.\n\n"
+                "When authorized, assign disjoint files. All helpers are leaves. Use only the "
+                "authorized workspace, role and task prefix with a stable slug matching "
+                "[A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9] and no '..'. "
+                f"Use {p.title_prefix} dispatch <role> --workspace <workspace> --task <prefixed-key> "
+                "--prompt-file <brief.md> --await-notify. On action=subscribe, subscribe to the "
+                "returned agent ID and repeat the identical command. Recover verified unsent "
+                f"work with {p.title_prefix} recover and the original role, workspace, task and brief. "
+                "Use your own UUID as --session if PASEO_AGENT_ID is unset. Wait for results "
+                "and verify before reporting. Only the root coordinator may request independent "
+                "reviews. Return unresolved or blocked work to the coordinator."
+            )
+            if not delegated and delegable and workspace and task and caller:
+                prefix = subtask_prefix(workspace, task, caller)
+                display_prefix = json.dumps(prefix) if any(ch in prefix for ch in "\r\n") else prefix
+                roles = ("reader, Explore, small-implementer" if p.subdelegation_roles == SUBDELEGATION_ROLES
+                         else ", ".join(sorted(p.subdelegation_roles)))
+                dynamic = (
+                    "Bounded two-level delegation authorized for this turn only.\n"
+                    f"- Workspace (same workspace only): {shlex.quote(workspace)}\n"
+                    f"- Task key prefix: {display_prefix}\n"
+                    f"- Allowed sub-roles: {roles} only\n"
+                    f"- Caller UUID: {caller}"
+                )
+            else:
+                dynamic = LEAF
+        if role in p.reader_roles:
+            static += "\n\n" + READ_ONLY + "\n\nReturn at most 8 lines with evidence anchors and gaps."
+        elif review:
+            static += "\n\n" + READ_ONLY
+    static = static.replace(IMPLEMENTER_REPORTING_POLICY, "").strip()
+    if reporting:
+        static = "\n\n".join(filter(None, (static, reporting)))
+        if reporting in dynamic:
+            dynamic = dynamic.replace(reporting, "").strip()
+    return static, dynamic
+
+
 def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, delegated=False,
-                delegable=True, policy=None):
+                delegable=True, policy=None, guards=None, static_at_launch=False):
     p = policy or DEFAULT_POLICY
     if is_create and review and args.delta is not None:
         if full_prompt is None:
             raise Blocked("fresh review requires --full-prompt-file")
         prompt = full_prompt
-    if p.turn_guard_fn is not None:
-        guard = p.turn_guard_fn(
-            args.role,
-            review,
-            workspace=args.workspace,
-            task=args.task,
-            caller=agent,
-            delegated=delegated,
-            delegable=delegable,
-        )
-    else:
-        guard = turn_guard(
-            args.role,
-            review,
-            workspace=args.workspace,
-            task=args.task,
-            caller=agent,
-            delegated=delegated,
-            delegable=delegable,
-            policy=p,
-        )
-    if p.resident is not None and args.role in p.resident.roles and p.resident.turn_prompt is not None:
+    static, dynamic = guards if guards is not None else guard_parts(
+        args.role, review, workspace=args.workspace, task=args.task, caller=agent,
+        delegated=delegated, delegable=delegable, policy=p,
+    )
+    resident = p.resident is not None and args.role in p.resident.roles
+    turn_text = None
+    if resident and p.resident.turn_prompt is not None:
         turn_text, _ = p.resident.turn_prompt(args.role)
-        if turn_text:
-            guard += "\n\n" + turn_text
-    brief = f"{guard}\n\n{prompt}"
-    if (
-        (args.role in IMPLEMENTER_ROLES or args.role in p.delegating_implementers)
-        and IMPLEMENTER_REPORTING_POLICY not in brief
-    ):
-        return f"{guard}\n\n{IMPLEMENTER_REPORTING_POLICY}\n\n{prompt}"
-    return brief
+
+    lines = prompt.splitlines(keepends=True)
+    index, first = next((i, line) for i, line in enumerate(lines) if line.strip())
+    headline = first.strip()
+    body = prompt
+    if len(headline) > HEADLINE_LIMIT:
+        headline = headline[:HEADLINE_LIMIT - 1] + "…"
+    elif first.rstrip() == headline:
+        remaining = "".join(lines[index + 1:])
+        project, separator, action = headline.partition("｜")
+        explicit_headline = separator and re.fullmatch(r"\w[\w .-]*", project) and action.strip()
+        # Keep structured briefs intact unless they begin with an explicit headline.
+        standalone = (
+            not remaining.strip()
+            or (not review and not resident and headline[0].isalnum()
+                and not lines[index + 1].strip())
+        )
+        if explicit_headline:
+            body = remaining
+        elif standalone:
+            body = remaining.lstrip("\r\n")
+
+    reporting = ""
+    if args.role in IMPLEMENTER_ROLES | p.delegating_implementers:
+        reporting = IMPLEMENTER_REPORTING_POLICY
+        static = static.replace(reporting, "").rstrip("\n")
+        if body.startswith(reporting):
+            body = body.removeprefix(reporting).lstrip("\r\n")
+        if reporting in body:
+            body = body.replace(reporting, "")
+        if turn_text and reporting in turn_text:
+            turn_text = turn_text.replace(reporting, "").strip()
+
+    return "\n\n".join(filter(None, (
+        headline, dynamic, None if static_at_launch else static, turn_text,
+        None if static_at_launch else reporting, body,
+    )))
 
 
-def launch_settings(profile, override):
+def launch_settings(profile, override, *, static=None):
     settings = {}
     mode = profile.get("modeId")
     if mode is not None:
@@ -550,7 +626,22 @@ def launch_settings(profile, override):
         settings["thinkingOptionId"] = profile["thinkingOptionId"]
     if profile.get("options"):
         settings["features"] = profile["options"]
-    system = override if override is not None else profile.get("systemPrompt")
+    profile_prompt = profile.get("systemPrompt")
+    if static is None:
+        system = override if override is not None else profile_prompt
+    else:
+        if profile_prompt is not None and not isinstance(profile_prompt, str):
+            raise Blocked("invalid profile systemPrompt")
+        # Keep a single canonical copy for Implementers, including migrated profiles.
+        sources = [
+            text.replace(IMPLEMENTER_REPORTING_POLICY, "").strip("\r\n")
+            if IMPLEMENTER_REPORTING_POLICY in text else text
+            for text in (profile_prompt, override) if text
+        ]
+        system = "\n\n".join(filter(None, dict.fromkeys(sources)))
+        for rule in static.split("\n\n"):
+            if rule and rule not in system:
+                system = "\n\n".join(filter(None, (system, rule)))
     if system:
         settings["systemPrompt"] = system
     return settings
@@ -1325,6 +1416,15 @@ class Router:
                 raise Blocked("resume with the original --behavior or omit the flag")
             return saved
 
+        share_resident_rules = is_resident and args.role not in p.delegating_implementers
+
+        def launch_proof(choice, static, creation_attempt, *, legacy_role=None):
+            shared = share_resident_rules and legacy_role is None
+            version = "resident-launch-rules-v1" if shared else "launch-rules-v1"
+            role = role_scope if shared else (legacy_role or args.role)
+            return digest(version, role, scope, args.workspace, caller,
+                          choice["agent"], choice["profile"], creation_attempt, static)
+
         def deliver(choice, retired, expected=None):
             if choice["agent"] in cancelled:
                 raise Blocked("target agent was cancelled; reconcile in Paseo before retrying")
@@ -1359,6 +1459,8 @@ class Router:
             current = self.verify_child_parent(
                 choice["agent"], caller, args.workspace, labels, resume=resume
             )
+            rows = [a for a in inventory if a.get("agentId") == choice["agent"]]
+            row = rows[0] if len(rows) == 1 else None
             delegable = False
             if args.role in p.delegating_implementers and expected_delegated is None and not legacy:
                 if creating:
@@ -1374,10 +1476,44 @@ class Router:
                         scope=scope,
                         profile=choice["profile"],
                     )
-                    row = next((a for a in inventory if a.get("agentId") == choice["agent"]), None)
                     delegable = row is not None and self._matches_delegating_record(
                         choice["agent"], expected_deleg, row
                     )
+            guards = guard_parts(
+                args.role, review, workspace=args.workspace, task=args.task, caller=choice["agent"],
+                delegated=expected_delegated is not None, delegable=delegable, policy=p,
+            )
+            proof = None
+            if creating:
+                proof = (task.get("pending") or {}).get("launchRules")
+                static_at_launch = proof == launch_proof(choice, guards[0], attempt) or (
+                    share_resident_rules
+                    and proof == launch_proof(choice, guards[0], attempt, legacy_role=args.role)
+                )
+            else:
+                records = self.state.get("dispatchRecords", {})
+                record = records.get(choice["agent"]) if isinstance(records, dict) else None
+                row_labels = row.get("labels") if row else None
+                creation_attempt = row_labels.get(p.request_label) if isinstance(row_labels, dict) else None
+                origin_role = record.get("role") if isinstance(record, dict) else None
+                same_resident = (
+                    share_resident_rules and isinstance(origin_role, str)
+                    and origin_role in resident_cfg.roles and origin_role not in p.delegating_implementers
+                    and choice["profile"] == resident_cfg.profile_name
+                )
+                static_at_launch = (
+                    isinstance(record, dict)
+                    and record.get("status") == "completed"
+                    and not record.get("ambiguous")
+                    and isinstance(creation_attempt, str)
+                    and (same_resident if share_resident_rules else origin_role == args.role)
+                    and (
+                        record.get("launchRules") == launch_proof(choice, guards[0], creation_attempt)
+                        or (same_resident and record.get("launchRules") == launch_proof(
+                            choice, guards[0], creation_attempt, legacy_role=origin_role,
+                        ))
+                    )
+                )
             brief = build_brief(
                 args,
                 review,
@@ -1388,6 +1524,8 @@ class Router:
                 delegated=expected_delegated is not None,
                 delegable=delegable,
                 policy=p,
+                guards=guards,
+                static_at_launch=static_at_launch,
             )
             expected_provider = expected_model = None
             if choice.get("provider") and "/" in choice["provider"]:
@@ -1419,6 +1557,8 @@ class Router:
                 ):
                     raise Blocked("worker model mismatch; reconcile in Paseo before retrying")
             meta = {**tier_meta, "activeTurnBehavior": behavior}
+            if creating and static_at_launch:
+                meta["launchRules"] = proof
             if allow_cross and expected_provider:
                 meta["expectedProvider"] = expected_provider
             if allow_cross and expected_model:
@@ -1508,6 +1648,8 @@ class Router:
                 "depth": 2 if expected_delegated is not None else 1,
                 "labels": dict(labels),
             }
+            if creating and static_at_launch:
+                record["launchRules"] = proof
             self.complete(
                 task,
                 frame,
@@ -1697,7 +1839,11 @@ class Router:
                 choice.update(resumeOnSend=True, modelSyncDeferred=True)
         else:
             profile, names, retired = self.profile(args, explicit, retired)
-            settings = launch_settings(profile, override)
+            launch_static, _ = guard_parts(
+                args.role, review, workspace=args.workspace, task=args.task,
+                delegated=expected_delegated is not None, policy=p, for_launch=True,
+            )
+            settings = launch_settings(profile, override, static=launch_static)
             choice = {"action": "create", **summary(profile, names, settings)}
         if args.dry_run:
             delegable = False
@@ -1728,6 +1874,12 @@ class Router:
                     delegated=expected_delegated is not None,
                     delegable=delegable,
                 )
+            elif p.split_guard_fn is not None:
+                rendered_guard = "\n\n".join(filter(None, guard_parts(
+                    args.role, review, workspace=args.workspace, task=args.task,
+                    caller=choice.get("agent"), delegated=expected_delegated is not None,
+                    delegable=False, policy=p,
+                )))
             else:
                 rendered_guard = turn_guard(
                     args.role,
@@ -1806,6 +1958,12 @@ class Router:
             if "parentAgentId" in result and result["parentAgentId"] != caller:
                 raise Blocked("created agent parent mismatch; reconcile in Paseo before retrying")
             choice["agent"] = agent
+            if not any(
+                a.get("agentId") == agent or a.get("labels", {}).get(p.request_label) == attempt
+                for a in verified_agents
+            ):
+                task["pending"]["launchRules"] = launch_proof(choice, launch_static, attempt)
+                self.persist()
         except Blocked:
             self.session_state.pop("profiles", None)
             self.persist()
@@ -1831,10 +1989,18 @@ class Router:
         if not isinstance(existing, dict) or existing.get("ambiguous"):
             records[agent_id] = {"agent": agent_id, "ambiguous": True}
             return
+        p = self.policy
+        old_role, new_role = existing.get("role"), expected["role"]
+        resident_alias = (
+            not creating and p.resident is not None
+            and isinstance(old_role, str) and old_role in p.resident.roles and new_role in p.resident.roles
+            and old_role not in p.delegating_implementers and new_role not in p.delegating_implementers
+            and expected["labels"][p.profile_label] == p.resident.profile_name
+        )
         same = (
             existing.get("status") == "completed"
             and existing.get("agent") == expected["agent"]
-            and existing.get("role") == expected["role"]
+            and (old_role == new_role or resident_alias)
             and existing.get("workspace") == expected["workspace"]
             and existing.get("root") == expected["root"]
             and existing.get("task") == expected["task"]

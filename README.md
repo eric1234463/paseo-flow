@@ -108,7 +108,9 @@ Unknown mappings and stale reports can block selection. Use `--refresh` after up
 To override a role prompt, put a nonempty Markdown file in
 `~/.config/paseo-flow/roles/`, for example `Explore.md`. The filename must
 match the CLI role. The file replaces the bundled prompt for that role.
-Review these files before use. They supply instructions to new agents.
+Review these files before use. New agents receive the selected profile's
+system prompt, the role prompt, and any missing fixed role rules. The
+launch keeps the profile's mode, model options, and thinking settings.
 
 ### Concurrent helpers
 
@@ -119,7 +121,22 @@ agent with an empty context. Put new instructions in the brief. Check
 
 A verified first-level implementer receives a task prefix in its delivered brief. It can append a stable slug and request a reader, code exploration or a small implementation in the same workspace. The helper cannot delegate. Use separate files for parallel edits.
 
-Every delivered implementation brief, including one sent to a reused worker, carries a reporting policy. Work independently without routine progress, acknowledgements, or reports of self-resolvable failures. Escalate only a needed decision or authorization, or a real blocker, with evidence and a specific ask. Send one final handoff with the result, verification evidence, and remaining gaps. As a coordinator, follow up only when a new decision, requirement, correction, or actionable evidence changes what the child should do next. Explicit user instructions and required safety notifications still take precedence.
+Every delivered brief opens with the first nonblank line of the selected prompt. A reused reviewer sees the delta headline, and a reviewer starting a fresh context for a delta sees the full brief headline. Per-turn authorization and any resident turn instructions follow. Headlines longer than 120 characters are shortened with an ellipsis, with the complete line kept in the body. An explicit short `Project｜Action` headline appears once, even when the next line starts the body. The text following that line, including structured review or resident frames, stays intact.
+
+Fixed role rules live in the launch system prompt. For Implementers, these
+include the reporting policy. The routing journal records which agent was
+created with the current fixed rules. When that evidence is missing or
+no longer matches, the brief carries the full current guard, including the
+Implementer reporting policy where applicable. Delegation scope and resident
+turn permissions are evaluated for each send, including after recovery.
+
+Implementers work independently without routine progress, acknowledgements,
+or reports of self-resolvable failures. Escalate only a needed decision or
+authorization, or a real blocker, with evidence and a specific ask. Send one
+final handoff with the result, verification evidence, and remaining gaps.
+As a coordinator, follow up only when a new decision, requirement,
+correction, or actionable evidence changes what the child should do next.
+Explicit user instructions and required safety notifications still take precedence.
 
 Requests from different implementers can overlap. Each implementer's own requests queue. The router saves only the changes from that dispatch under a short journal lock. Coordinator operations wait for in-flight helper dispatches. No new flags are required.
 
@@ -193,6 +210,17 @@ Use the same policy to register routing commands and to run them. Prefer
 for integrations that also need custom role prompts, a resident worker
 shared by several roles, or additional commands. Treat hooks as trusted
 code with the permissions of the launcher.
+
+`Policy.split_guard_fn(role, review, *, workspace, task, caller, delegated, delegable)`
+returns a `tuple[str, str]` with the fixed rules and the per-turn guard.
+Keep the fixed text stable for a role and review mode. Put all turn grants,
+permission switches, workspace and task scope, and agent identity in the
+per-turn text. At launch, `caller` is `None` and `delegable` is `False`.
+On delivery, `caller` is the verified target agent ID. The core adds the
+Implementer reporting policy. When supplied, the existing `turn_guard_fn`
+still renders previews. An adapter with only `turn_guard_fn` keeps its
+callback output in every delivered turn. `ResidentPolicy.turn_prompt`
+continues to supply resident-specific instructions on every delivery.
 
 To keep existing workers, preserve the launcher's cache directory, label
 names, task normalization, role prompt text and profile names. Use the same
