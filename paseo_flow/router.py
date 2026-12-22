@@ -503,7 +503,13 @@ def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegate
 _PARAGRAPH_SPLIT = re.compile(r"(?:\r?\n){2}")
 _STRUCTURAL_HEADLINE = re.compile(
     r"^(?:[`~<>#|=]|[-*_](?:\s*[-*_]){2,}\s*$|[-+*](?:\s|$)|\d+[.)](?:\s|$))"
-    r"|`{3,}|~{3,}|<!--|</?[A-Za-z!]"
+    r"|`{3,}|~{3,}|<!--|-->|<\?|<!(?:[A-Za-z]|\[CDATA\[)"
+    r"|(?i:</?(?:script|style|pre|textarea|title|iframe|frameset|frame|object|embed|"
+    r"svg|math|noscript|template|xmp|plaintext|listing|blockquote|details|div|"
+    r"html|head|body|meta|link|base|form|input|button|img|audio|video|source|"
+    r"track|canvas|portal)(?=$|[\s/>]))"
+    r"|(?i:<[A-Za-z][A-Za-z0-9-]*(?:\s+|/)(?:on[a-z]+|href|src|srcdoc|style|formaction|xlink:href)\s*=)"
+    r"|<[A-Za-z][A-Za-z0-9-]*\s+[A-Za-z_:][A-Za-z0-9_.:-]*\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>]+)[^<>]*>"
 )
 _EXPLICIT_PROJECT = re.compile(r"(?:\w|@\w)[\w .+\-#/／&()'’]*")
 

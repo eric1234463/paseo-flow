@@ -619,6 +619,20 @@ class RoutingTests(unittest.TestCase):
         for marker in (
             "```yaml", "~~~md", "> ```yaml", "- ```yaml", "1. ```yaml",
             "# Heading", "<!-- hidden", "<pre>", "---", "| a | b |",
+            "<b>bold</b>",
+            "TASK-42｜修正 <!-- hidden -->",
+            "TASK-42｜修正 <script>alert(1)</script>",
+            "TASK-42｜修正 <SCRIPT>",
+            "TASK-42｜修正 <pre>code</pre>",
+            "TASK-42｜修正 </div>",
+            "TASK-42｜修正 <img src=x>",
+            "TASK-42｜修正 <svg/onload=alert(1)>",
+            'TASK-42｜修正 <a href="javascript:alert(1)">click</a>',
+            'TASK-42｜修正 <b class="x">bold</b>',
+            'TASK-42｜修正 <?xml version="1.0"?>',
+            "TASK-42｜修正 <!DOCTYPE html>",
+            "TASK-42｜修正 <![CDATA[x]]>",
+            "TASK-42｜修正 <blockquote>quote</blockquote>",
         ):
             with self.subTest(marker=marker):
                 prompt = f"{marker}\nkey: value\n"
@@ -646,6 +660,11 @@ class RoutingTests(unittest.TestCase):
             "R&D｜評估方案",
             "App (iOS)｜修正閃退",
             "Eric's App｜更新設定",
+            "TASK-42｜修正 a<b 判斷",
+            "C++｜修正 vector<int> 轉換",
+            "TASK-42｜修正 Map<string, int> 與 x<y",
+            "C++｜修正 std::vector<std::pair<int, double>> 排序",
+            "TASK-42｜修正 a<b && c=d>e",
         ):
             with self.subTest(headline=headline):
                 body = "詳細內容\n- item\n  key: val\n"
