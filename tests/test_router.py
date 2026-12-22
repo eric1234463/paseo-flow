@@ -6,6 +6,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -569,6 +571,96 @@ class RoutingTests(unittest.TestCase):
                 self.review(task=frame.splitlines()[0])
                 self.assertTrue(self.paseo.steps("send_agent_prompt")[-1]["prompt"].endswith(frame))
 
+    def test_unmanaged_profile_prompt_handles_mixed_line_endings_and_stray_cr(self):
+        leaf = router.LEAF
+        read_only = router.READ_ONLY
+        reporting = router.IMPLEMENTER_REPORTING_POLICY
+        cases = [
+            (leaf + "\r\n\nProfile guidance", leaf, "Profile guidance"),
+            (leaf + "\n\r\nProfile guidance", leaf, "Profile guidance"),
+            (leaf + "\r\n\r\nProfile guidance", leaf, "Profile guidance"),
+            (leaf + "\n\nProfile guidance", leaf, "Profile guidance"),
+            (leaf + "\r\n\n" + read_only + "\n\r\nProfile guidance", f"{leaf}\n\n{read_only}", "Profile guidance"),
+            (leaf + "\r\n\n", leaf, ""),
+            (leaf + "\r", leaf, leaf + "\r"),
+            (leaf + "\r\r\n\nProfile guidance", leaf, leaf + "\r\r\n\nProfile guidance"),
+            (leaf + "\rProfile guidance", leaf, leaf + "\rProfile guidance"),
+            (reporting + "\r\n\n" + leaf + "\n\r\nGuidance", f"{reporting}\n\n{leaf}", "Guidance"),
+        ]
+        script = (
+            "import json, sys\n"
+            "from paseo_flow import router\n"
+            "text, static = json.loads(sys.argv[1])\n"
+            "print(json.dumps(router.unmanaged_profile_prompt(text, static)))\n"
+        )
+        for text, static, expected in cases:
+            with self.subTest(text=text[:48]):
+                proc = subprocess.run(
+                    [sys.executable, "-c", script, json.dumps([text, static])],
+                    capture_output=True, text=True, timeout=2,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout), expected)
+        self.assertEqual(router.after_leading_rule(leaf + "\r\n\nBody", leaf), "Body")
+        self.assertEqual(router.after_leading_rule(leaf + "\n\r\nBody", leaf), "Body")
+
+    def test_structural_headlines_render_inert_previews_and_preserve_body(self):
+        resident = router.ResidentPolicy(
+            roles=frozenset({"implementer"}), scope_role="resident-implementer",
+            profile_name="Implementer", normalize_task=lambda task: task,
+            reject_non_resident_task=lambda task: None, find_candidate=None, lock_name=None,
+            turn_prompt=lambda role: ("Resident instructions for this turn.", None),
+        )
+        grant = "Bounded two-level delegation authorized for this turn only."
+        policy = replace(router.DEFAULT_POLICY, resident=resident, split_guard_fn=lambda *a, **k: (
+            f"{router.LEAF}\n\n{router.READ_ONLY}", grant,
+        ))
+        args = cli.parser().parse_args(["dispatch", "implementer", "--workspace", "ws", "--task", "task"])
+        for marker in (
+            "```yaml", "~~~md", "> ```yaml", "- ```yaml", "1. ```yaml",
+            "# Heading", "<!-- hidden", "<pre>", "---", "| a | b |",
+        ):
+            with self.subTest(marker=marker):
+                prompt = f"{marker}\nkey: value\n"
+                brief = router.build_brief(args, False, prompt, None, True, policy=policy, static_at_launch=False)
+                headline = brief.splitlines()[0]
+                self.assertLessEqual(len(headline), router.HEADLINE_LIMIT)
+                for forbidden in ("`", "~", "<", ">", "#", "|"):
+                    self.assertNotIn(forbidden, headline)
+                self.assertNotRegex(headline, r"^(?:[-+*]|\d+[.)])\s|^-{3,}$")
+                self.assertTrue(brief.endswith(prompt))
+                body_pos = brief.rfind(prompt)
+                for control in (grant, router.LEAF, router.READ_ONLY, "Resident instructions for this turn."):
+                    pos = brief.find(control)
+                    self.assertGreater(pos, len(headline))
+                    self.assertLess(pos, body_pos)
+
+    def test_explicit_headlines_allow_ordinary_project_punctuation(self):
+        for headline in (
+            "C++｜修復編譯錯誤",
+            "C#｜修正介面",
+            "F#｜更新套件",
+            "Next.js｜調整快取",
+            "org/repo｜修正 CI",
+            "@scope/pkg｜升級相依",
+            "R&D｜評估方案",
+            "App (iOS)｜修正閃退",
+            "Eric's App｜更新設定",
+        ):
+            with self.subTest(headline=headline):
+                body = "詳細內容\n- item\n  key: val\n"
+                self.prompt.write_text(f"{headline}\n{body}", encoding="utf-8")
+                self.route("reader", task=headline)
+                sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+                self.assertEqual(sent, f"{headline}\n\n{body}")
+                self.assertEqual(sent.count(headline), 1)
+        for frame in ("Frame: locked｜details\nbody\n", "```yaml｜foo\nbody\n", "1. Review｜details\nbody\n"):
+            with self.subTest(frame=frame):
+                self.prompt.write_text(frame, encoding="utf-8")
+                self.route("reader", task=frame.splitlines()[0])
+                sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+                self.assertTrue(sent.endswith(frame))
+
     def test_launch_proof_is_bound_to_agent_and_static_guard_version(self):
         static = f"{router.LEAF}\n\n{router.READ_ONLY}"
 
@@ -703,7 +795,12 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(len(self.paseo.steps("create_agent")), 1)
 
     def test_long_and_structured_headlines_keep_the_original_prompt(self):
-        for title in ("修" * 200, "    indented Markdown", "```yaml", "Structured frame"):
+        for title, expected in (
+            ("修" * 200, "修" * 119 + "…"),
+            ("    indented Markdown", "indented Markdown"),
+            ("```yaml", "Structured brief: yaml"),
+            ("Structured frame", "Structured frame"),
+        ):
             with self.subTest(title=title):
                 prompt = f"\n{title}\n  key: value\n\n"
                 self.prompt.write_text(prompt, encoding="utf-8")
@@ -711,7 +808,7 @@ class RoutingTests(unittest.TestCase):
                 sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
                 headline = sent.splitlines()[0]
                 self.assertLessEqual(len(headline), 120)
-                self.assertEqual(headline, title.strip() if len(title) <= 120 else "修" * 119 + "…")
+                self.assertEqual(headline, expected)
                 self.assertTrue(sent.endswith(prompt))
 
     def test_warm_reuse_is_scoped_and_does_not_refresh_profiles(self):
@@ -799,7 +896,7 @@ class RoutingTests(unittest.TestCase):
         result = self.review("--delta", "1")
         self.assertEqual(result["agent"], first["agent"])
         sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
-        self.assertEqual(sent.splitlines()[0], "---")
+        self.assertEqual(sent.splitlines()[0], "Structured brief")
         self.assertTrue(sent.endswith(delta))
         self.paseo.agents[first["agent"]]["status"] = "closed"
         with self.assertRaisesRegex(router.Blocked, "--full-prompt-file"):

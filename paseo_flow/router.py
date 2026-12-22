@@ -500,26 +500,53 @@ def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegate
     return guard
 
 
+_PARAGRAPH_SPLIT = re.compile(r"(?:\r?\n){2}")
+_STRUCTURAL_HEADLINE = re.compile(
+    r"^(?:[`~<>#|=]|[-*_](?:\s*[-*_]){2,}\s*$|[-+*](?:\s|$)|\d+[.)](?:\s|$))"
+    r"|`{3,}|~{3,}|<!--|</?[A-Za-z!]"
+)
+_EXPLICIT_PROJECT = re.compile(r"(?:\w|@\w)[\w .+\-#/／&()'’]*")
+
+
+def _inert_preview(headline):
+    cleaned = re.sub(r"<!--", " ", headline)
+    cleaned = re.sub(r"[^\w .,!?…'’()／/，。！？、+-]+", " ", cleaned)
+    cleaned = re.sub(r"^(?:\d+[.)]\s*|[-+]\s*)+", "", cleaned)
+    cleaned = " ".join(cleaned.split()).strip(" -+.,!?")
+    preview = f"Structured brief: {cleaned}" if cleaned else "Structured brief"
+    return preview if len(preview) <= HEADLINE_LIMIT else preview[:HEADLINE_LIMIT - 1] + "…"
+
+
 def after_leading_rule(text, rule):
+    if not rule:
+        return text
     rest = text.removeprefix(rule)
     if rest == text:
         return text
     if rest in ("", "\n", "\r\n"):
         return ""
-    for separator in ("\n\n", "\r\n\r\n"):
-        if rest.startswith(separator):
-            return rest[len(separator):]
+    match = _PARAGRAPH_SPLIT.match(rest)
+    if match is not None:
+        return rest[match.end():]
     return text
 
 
 def unmanaged_profile_prompt(text, static):
-    managed = set(static.split("\n\n")) | {IMPLEMENTER_REPORTING_POLICY}
+    managed = set(static.replace("\r\n", "\n").split("\n\n")) | {IMPLEMENTER_REPORTING_POLICY}
     managed.discard("")
     while True:
-        paragraph = re.split(r"\r?\n\r?\n", text, maxsplit=1)[0].rstrip("\r\n")
+        match = _PARAGRAPH_SPLIT.search(text)
+        if match is None:
+            if text.removesuffix("\r\n").removesuffix("\n").replace("\r\n", "\n") in managed:
+                return ""
+            break
+        paragraph = text[:match.start()]
         if paragraph.replace("\r\n", "\n") not in managed:
             break
-        text = after_leading_rule(text, paragraph)
+        next_text = text[match.end():]
+        if len(next_text) >= len(text):
+            break
+        text = next_text
 
     # Older profiles may end with the reporting paragraph after plain prose.
     prose, separator, last = text.rpartition("\n\n")
@@ -634,12 +661,14 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
     index, first = next((i, line) for i, line in enumerate(lines) if line.strip())
     headline = first.strip()
     body = prompt
-    if len(headline) > HEADLINE_LIMIT:
+    if _STRUCTURAL_HEADLINE.search(headline):
+        headline = _inert_preview(headline)
+    elif len(headline) > HEADLINE_LIMIT:
         headline = headline[:HEADLINE_LIMIT - 1] + "…"
     elif first.rstrip() == headline:
         remaining = "".join(lines[index + 1:])
         project, separator, action = headline.partition("｜")
-        explicit_headline = separator and re.fullmatch(r"\w[\w .-]*", project) and action.strip()
+        explicit_headline = separator and _EXPLICIT_PROJECT.fullmatch(project) and action.strip()
         plain_headline = (
             re.fullmatch(r"\w[\w .,!?…'’()／/，。！？、-]*", headline)
             and not re.match(r"\d+[.)]\s", headline)
