@@ -43,7 +43,52 @@ class Operations(unittest.TestCase):
         self.assertEqual(self.recover()["agent"], child)
         with self.assertRaises(router.Blocked):
             self.recover()
-        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 1)
+        self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")], ["steer"])
+
+    def test_recover_keeps_original_queue_behavior_and_rejects_mismatch(self):
+        child = self.route("reader", "--await-notify", "--behavior", "queue")["agent"]
+        self.paseo.subscribed = True
+        with self.assertRaisesRegex(router.Blocked, "original --behavior"):
+            self.recover("reader", "--behavior", "steer")
+        self.assertFalse(self.paseo.steps("send_agent_prompt"))
+        self.assertEqual(self.recover()["agent"], child)
+        self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")], ["queue"])
+
+    def test_repeated_awaited_dispatch_keeps_original_queue_behavior(self):
+        child = self.route("reader", "--await-notify", "--behavior", "queue")["agent"]
+        self.paseo.subscribed = True
+        self.assertEqual(self.route("reader", "--await-notify")["agent"], child)
+        self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")], ["queue"])
+
+    def test_confirmed_not_sent_keeps_original_queue_behavior(self):
+        self.paseo.timeout = "send_agent_prompt"
+        with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+            self.route("reader", "--behavior", "queue")
+        self.paseo.timeout = None
+        with self.assertRaisesRegex(router.Blocked, "original --behavior"):
+            self.route("reader", "--confirmed-not-sent", "--behavior", "steer")
+        self.route("reader", "--confirmed-not-sent")
+        self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")],
+                         ["queue", "queue"])
+
+    def test_legacy_subscription_checkpoint_keeps_queue_behavior(self):
+        child = self.route("reader", "--await-notify")["agent"]
+        pending = next(iter(self.state["tasks"].values()))["pending"]
+        del pending["activeTurnBehavior"]  # Journals from before --behavior.
+        self.paseo.subscribed = True
+        self.assertEqual(self.recover()["agent"], child)
+        self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")], ["queue"])
+
+    def test_recovered_implementation_brief_gets_reporting_policy_once(self):
+        child = self.route("implementer", "--await-notify", "--behavior", "queue")["agent"]
+        self.assertFalse(self.paseo.steps("send_agent_prompt"))
+        self.paseo.subscribed = True
+        self.assertEqual(self.recover("implementer")["agent"], child)
+        self.assertEqual(self.route("implementer")["action"], "already-sent")
+        send, = self.paseo.steps("send_agent_prompt")
+        self.assertEqual(send["activeTurnBehavior"], "queue")
+        self.assertEqual(send["prompt"].count("Implementer reporting policy:"), 1)
+        self.assertTrue(send["prompt"].endswith("Original private brief"))
 
     def test_uncertain_never_auto_send(self):
         self.paseo.timeout = "send_agent_prompt"
@@ -74,7 +119,7 @@ class Operations(unittest.TestCase):
     def test_only_unique_empty_create_recovered(self):
         self.paseo.timeout = "create_agent"
         with self.assertRaises(router.Blocked):
-            self.route("reader")
+            self.route("reader", "--behavior", "queue")
         self.paseo.timeout = None
         with self.assertRaises(router.Blocked):
             self.recover()
@@ -99,6 +144,9 @@ class Operations(unittest.TestCase):
         self.assertEqual(self.recover()["agent"], "child")
         self.assertEqual(len(self.paseo.steps("create_agent")), 1)
         self.assertFalse(self.paseo.steps("send_agent_prompt"))
+        self.paseo.subscribed = True
+        self.assertEqual(self.recover("reader", "--behavior", "queue")["agent"], "child")
+        self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")], ["queue"])
 
     def test_no_model_switch_when_busy_or_quota_blocked(self):
         r = Mock(now=self.now)

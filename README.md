@@ -52,7 +52,9 @@ paseo-flow dispatch reader --workspace "$PASEO_WORKSPACE_ID" \
 ```
 
 4. If the result says `subscribe` and `sent: false`, ask the **same coordinator** to call its agent-scoped Paseo `subscribe_agent` tool with the returned child ID. Repeat the identical command. If the tool is unavailable, stop here. The router checks the subscription before sending.
-5. A successful `create` or `reuse` acknowledges delivery. Wait for the completion notification before relying on the result. An identical request returns `already-sent`. For a new question, change the brief and keep the task key. Remove the temporary file once delivery is settled.
+5. A successful `create` or `reuse` acknowledges that Paseo accepted the prompt. When present, `deliveryStatus: "sent"` is a send acknowledgement and `deliveryStatus: "queued"` acknowledges queue admission. Neither means the child has finished. An identical request returns `already-sent`, even if `--behavior` changes. It preserves the original `deliveryStatus` if recorded; older receipts may omit it. For a new question, change the brief and keep the task key. Remove the temporary file once delivery is settled.
+
+New dispatches default to `--behavior steer`: when the provider supports steering, a prompt can join the running turn; otherwise Paseo may queue it. Use `--behavior queue` to wait for the running turn to finish instead.
 
 ## Routing
 
@@ -117,6 +119,8 @@ agent with an empty context. Put new instructions in the brief. Check
 
 A verified first-level implementer receives a task prefix in its delivered brief. It can append a stable slug and request a reader, code exploration or a small implementation in the same workspace. The helper cannot delegate. Use separate files for parallel edits.
 
+Every delivered implementation brief, including one sent to a reused worker, carries a reporting policy. Work independently without routine progress, acknowledgements, or reports of self-resolvable failures. Escalate only a needed decision or authorization, or a real blocker, with evidence and a specific ask. Send one final handoff with the result, verification evidence, and remaining gaps. As a coordinator, follow up only when a new decision, requirement, correction, or actionable evidence changes what the child should do next. Explicit user instructions and required safety notifications still take precedence.
+
 Requests from different implementers can overlap. Each implementer's own requests queue. The router saves only the changes from that dispatch under a short journal lock. Coordinator operations wait for in-flight helper dispatches. No new flags are required.
 
 ### Review changes
@@ -138,6 +142,8 @@ Follow the subscription steps for each request. Supply the original requirements
 ### Recovery
 
 Run `paseo-flow doctor --workspace "$PASEO_WORKSPACE_ID"` from the coordinator. For a verified unsent subscription checkpoint, repeat the original awaited command or use `recover` with the same role, workspace, task and brief. If delivery is uncertain, inspect the child and timeline first. Use `--confirmed-not-sent` only when you have evidence the original request never reached it. Clearing receipts can cause duplicate work.
+
+Recovery and retries keep the original delivery behavior. Omit `--behavior` to inherit it, or pass the same `steer` or `queue` value. Checkpoints written before `--behavior` retain the old `queue` behavior.
 
 If an unsent `subscribe` checkpoint is stuck because the child closed or
 the subscription tool is unavailable, you can abandon that specific

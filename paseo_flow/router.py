@@ -46,12 +46,24 @@ DELEGATING_IMPLEMENTERS = frozenset({
     "fast-implementer",
     "complex-implementer",
 })
+IMPLEMENTER_ROLES = DELEGATING_IMPLEMENTERS | {"small-implementer"}
+IMPLEMENTER_REPORTING_POLICY = (
+    "Implementer reporting policy: Work independently. Do not send routine progress updates, "
+    "acknowledgements, or notices about failures you can resolve. Escalate only when you need a "
+    "decision or authorization to proceed, or hit a blocker you cannot resolve; give concise "
+    "evidence and a specific ask. Send one final handoff with the result, verification evidence, "
+    "and remaining gaps. If coordinating others, follow up only when a new decision, requirement, "
+    "correction, or actionable evidence changes what the child should do next; do not acknowledge "
+    "or paraphrase. Explicit user instructions and required safety notifications take precedence."
+)
 SUBDELEGATION_ROLES = frozenset({"reader", "Explore", "small-implementer"})
 LABEL_PREFIX = "paseo-flow-"
 SCOPE = "paseo-flow-scope"
 PROFILE = "paseo-flow-profile"
 REQUEST = "paseo-flow-request"
 LIVE = {"idle", "running", "initializing"}
+ACTIVE_TURN_BEHAVIORS = ("steer", "queue")
+DEFAULT_ACTIVE_TURN_BEHAVIOR = "steer"
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 SUBTASK_SUFFIX_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?")
@@ -152,6 +164,11 @@ def add_commands(commands, *, policy=None):
             help="prior confirmed quota failure, continue after this profile",
         )
         if command != "select-profile":
+            cli.add_argument(
+                "--behavior",
+                choices=ACTIVE_TURN_BEHAVIORS,
+                help="active-turn behavior (new dispatches default to steer; retries keep the original)",
+            )
             cli.add_argument(
                 "--prepare-notify",
                 action="store_true",
@@ -513,7 +530,13 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
         turn_text, _ = p.resident.turn_prompt(args.role)
         if turn_text:
             guard += "\n\n" + turn_text
-    return f"{guard}\n\n{prompt}"
+    brief = f"{guard}\n\n{prompt}"
+    if (
+        (args.role in IMPLEMENTER_ROLES or args.role in p.delegating_implementers)
+        and IMPLEMENTER_REPORTING_POLICY not in brief
+    ):
+        return f"{guard}\n\n{IMPLEMENTER_REPORTING_POLICY}\n\n{prompt}"
+    return brief
 
 
 def launch_settings(profile, override):
@@ -1137,6 +1160,7 @@ class Router:
                 return p.ops_runner(self, args)
             return ops.run(self, args, policy=p)
         recover = args.command == "recover"
+        requested_behavior = getattr(args, "behavior", None)
         cancel_subscription = getattr(args, "cancel_subscription", None) if recover else None
         if recover:
             if cancel_subscription is not None:
@@ -1152,6 +1176,7 @@ class Router:
                     or args.prepare_notify
                     or args.await_notify
                     or args.refresh
+                    or requested_behavior is not None
                 ):
                     raise Blocked(
                         "--cancel-subscription cannot be combined with other recovery or dispatch flags"
@@ -1286,9 +1311,19 @@ class Router:
         known_failure = not args.quota_failed or args.quota_failed in names
         warm_retired = retired | retired_before(names, args.quota_failed) if known_failure else retired
         attempt = digest(scope, args.delta, receipt_prompt, full_prompt, sorted(warm_retired))
-        # Keep the receipt stable when a UI edit changes the current candidate order.
+        # Keep the receipt stable across profile reordering and delivery-mode changes.
         request = digest(scope, args.delta, receipt_prompt, full_prompt, args.quota_failed)
         receipts = frame.get("completed", {})
+        behavior = requested_behavior or DEFAULT_ACTIVE_TURN_BEHAVIOR
+
+        def resume_behavior():
+            # Older checkpoints were written when all delivery used queue.
+            saved = pending.get("activeTurnBehavior", "queue")
+            if saved not in ACTIVE_TURN_BEHAVIORS:
+                raise Blocked("invalid pending active-turn behavior")
+            if requested_behavior is not None and requested_behavior != saved:
+                raise Blocked("resume with the original --behavior or omit the flag")
+            return saved
 
         def deliver(choice, retired, expected=None):
             if choice["agent"] in cancelled:
@@ -1383,7 +1418,7 @@ class Router:
                     expected_model and current["model"] != expected_model
                 ):
                     raise Blocked("worker model mismatch; reconcile in Paseo before retrying")
-            meta = tier_meta.copy()
+            meta = {**tier_meta, "activeTurnBehavior": behavior}
             if allow_cross and expected_provider:
                 meta["expectedProvider"] = expected_provider
             if allow_cross and expected_model:
@@ -1448,9 +1483,9 @@ class Router:
                     "send_agent_prompt",
                     agentId=choice["agent"],
                     prompt=brief,
-                    activeTurnBehavior="queue",
+                    activeTurnBehavior=behavior,
                 )
-                if sent.get("success") is not True:
+                if not isinstance(sent, dict) or sent.get("success") is not True:
                     raise RuntimeError("missing send acknowledgement")
             except (RuntimeError, KeyboardInterrupt):
                 self.session_state.pop("profiles", None)
@@ -1458,6 +1493,8 @@ class Router:
                 raise Blocked(
                     "dispatch outcome uncertain; reconcile in Paseo before retrying"
                 ) from None
+            if sent.get("deliveryStatus") in ("sent", "queued"):
+                choice["deliveryStatus"] = sent["deliveryStatus"]
             record = {
                 "creating": creating,
                 "agent": choice["agent"],
@@ -1500,6 +1537,7 @@ class Router:
                 or pending["choice"]["action"] != "create"
             ):
                 raise Blocked("unverified create receipt")
+            behavior = resume_behavior()
             attempt = pending["attempt"]
             matches = [a for a in verified_agents if a.get("labels", {}).get(p.request_label) == attempt]
             if len(matches) != 1:
@@ -1529,6 +1567,7 @@ class Router:
                 or pending.get("workspace") != args.workspace
             ):
                 raise Blocked("resume the original --await-notify dispatch to the pending child")
+            behavior = resume_behavior()
             attempt = pending["attempt"]
             return deliver(
                 pending["choice"].copy(),
@@ -1545,6 +1584,7 @@ class Router:
             )
             if not same_request:
                 raise Blocked("reconciliation requires the same pending attempt")
+            behavior = resume_behavior()
             attempt = pending["attempt"]
             stage = pending.get("stage")
             if stage is None:
@@ -1734,6 +1774,7 @@ class Router:
             "workspace": args.workspace,
             "awaited": args.await_notify,
             **tier_meta,
+            "activeTurnBehavior": behavior,
             "attempt": attempt,
             "request": request,
             "retired": sorted(retired),
