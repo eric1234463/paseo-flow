@@ -503,7 +503,7 @@ def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegate
 _PARAGRAPH_SPLIT = re.compile(r"(?:\r?\n){2}")
 _STRUCTURAL_HEADLINE = re.compile(
     r"^(?:[`~<>#|=]|[-*_](?:\s*[-*_]){2,}\s*$|[-+*](?:\s|$)|\d+[.)](?:\s|$))"
-    r"|`{3,}|~{3,}|<!--|-->|<\?|<!(?:[A-Za-z]|\[CDATA\[)"
+    r"|`{3,}|~{3,}|<!--|<\?[A-Za-z_]|<!(?:[A-Za-z]|\[CDATA\[)"
     r"|(?i:</?(?:script|style|pre|textarea|title|iframe|frameset|frame|object|embed|"
     r"svg|math|noscript|template|xmp|plaintext|listing|blockquote|details|div|"
     r"html|head|body|meta|link|base|form|input|button|img|audio|video|source|"

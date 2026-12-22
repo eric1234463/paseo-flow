@@ -630,6 +630,8 @@ class RoutingTests(unittest.TestCase):
             'TASK-42｜修正 <a href="javascript:alert(1)">click</a>',
             'TASK-42｜修正 <b class="x">bold</b>',
             'TASK-42｜修正 <?xml version="1.0"?>',
+            "TASK-42｜修正 <?php echo 1 ?>",
+            "<?",
             "TASK-42｜修正 <!DOCTYPE html>",
             "TASK-42｜修正 <![CDATA[x]]>",
             "TASK-42｜修正 <blockquote>quote</blockquote>",
@@ -665,6 +667,9 @@ class RoutingTests(unittest.TestCase):
             "TASK-42｜修正 Map<string, int> 與 x<y",
             "C++｜修正 std::vector<std::pair<int, double>> 排序",
             "TASK-42｜修正 a<b && c=d>e",
+            "Java｜修正 List<?> 型別推斷",
+            "Java｜修正 List<? extends Number> 型別推斷",
+            "TASK-42｜追蹤 A --> B",
         ):
             with self.subTest(headline=headline):
                 body = "詳細內容\n- item\n  key: val\n"
