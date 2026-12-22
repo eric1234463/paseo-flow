@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 from .discovery import NOTE_PREFIX, sources_for
-from .router import REQUEST, UUID_RE, config_dir
+from .router import DEFAULT_ACTIVE_TURN_BEHAVIOR, REQUEST, UUID_RE, config_dir
 
 HERE = Path(__file__).resolve().parent
 
@@ -330,9 +330,13 @@ def _send(args, *, cli_fn=None):
             "--prompt-file",
             f.name,
             "--behavior",
-            args.get("activeTurnBehavior", "queue"),
+            args.get("activeTurnBehavior", DEFAULT_ACTIVE_TURN_BEHAVIOR),
             "--no-wait",
         )
-        if result.get("agentId") != args["agentId"] or result.get("status") not in ("sent", "queued"):
+        if (
+            not isinstance(result, dict)
+            or result.get("agentId") != args["agentId"]
+            or result.get("status") not in ("sent", "queued")
+        ):
             raise RuntimeError("Unverified Paseo send acknowledgement")
         return dict(success=True, deliveryStatus=result["status"])

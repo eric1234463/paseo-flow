@@ -73,7 +73,7 @@ class Paseo:
                 return self.create_override(agent_id, args)
             return {"agentId": agent_id}
         if tool == "send_agent_prompt":
-            return {"success": True, "deliveryStatus": "queued"}
+            return {"success": True, "deliveryStatus": getattr(self, "delivery_status", "queued")}
         raise AssertionError(tool)
 
     def steps(self, name):
@@ -323,11 +323,80 @@ class RoutingTests(unittest.TestCase):
             [first["agent"], other["agent"]],
         )
 
+    def test_behavior_and_delivery_ack_on_running_reuse(self):
+        first = self.route("reader")
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[0]["activeTurnBehavior"], "steer")
+        self.assertEqual(first["deliveryStatus"], "queued")  # Trust the daemon, not the requested mode.
+
+        self.paseo.agents[first["agent"]]["status"] = "running"
+        self.prompt.write_text("First follow-up", encoding="utf-8")
+        queued = self.route("reader", "--behavior", "queue")
+        self.assertEqual((queued["action"], queued["agent"], queued["deliveryStatus"]),
+                         ("reuse", first["agent"], "queued"))
+        duplicate = self.route("reader", "--behavior", "steer")
+        self.assertEqual((duplicate["action"], duplicate["deliveryStatus"]), ("already-sent", "queued"))
+
+        self.paseo.delivery_status = "sent"
+        self.prompt.write_text("Second follow-up", encoding="utf-8")
+        steered = self.route("reader")
+        self.assertEqual((steered["action"], steered["agent"], steered["deliveryStatus"]),
+                         ("reuse", first["agent"], "sent"))
+        self.assertEqual([s["activeTurnBehavior"] for s in self.paseo.steps("send_agent_prompt")],
+                         ["steer", "queue", "steer"])
+
+    def test_legacy_completed_receipt_deduplicates_without_delivery_status(self):
+        first = self.route("reader")
+        task, = self.state["tasks"].values()
+        frame, = task["frames"].values()
+        receipt, = frame["completed"].values()
+        del receipt["deliveryStatus"]
+
+        for flags in ((), ("--behavior", "queue")):
+            with self.subTest(flags=flags):
+                duplicate = self.route("reader", *flags)
+                self.assertEqual((duplicate["action"], duplicate["agent"]), ("already-sent", first["agent"]))
+                self.assertNotIn("deliveryStatus", duplicate)
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 1)
+
+    def test_reporting_policy_for_implementation_variants_on_create_and_reuse(self):
+        for role in ("implementer", "implementation-agent", "fast-implementer",
+                     "small-implementer", "complex-implementer"):
+            with self.subTest(role=role):
+                self.prompt.write_text("Implement the requested change.", encoding="utf-8")
+                first = self.route(role, task=role)
+                initial = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+                self.assertEqual(initial.count("Implementer reporting policy:"), 1)
+                self.assertIn("required safety notifications take precedence", initial)
+                self.assertTrue(initial.endswith("Implement the requested change."))
+
+                self.paseo.agents[first["agent"]]["status"] = "running"
+                self.prompt.write_text("User explicitly requests a progress report.", encoding="utf-8")
+                followup = self.route(role, task=role)
+                self.assertEqual((followup["action"], followup["agent"]), ("reuse", first["agent"]))
+                updated = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+                self.assertEqual(updated.count("Implementer reporting policy:"), 1)
+                self.assertTrue(updated.endswith("User explicitly requests a progress report."))
+
+    def test_reporting_policy_does_not_change_read_only_briefs(self):
+        self.route("reader")
+        self.review(task="review")
+        for send in self.paseo.steps("send_agent_prompt"):
+            self.assertNotIn("Implementer reporting policy:", send["prompt"])
+            self.assertIn(router.READ_ONLY, send["prompt"])
+
+    def test_reporting_policy_is_not_added_twice_to_the_same_brief(self):
+        prompt = f"{router.IMPLEMENTER_REPORTING_POLICY}\n\nDo not change the supplied brief."
+        self.prompt.write_text(prompt, encoding="utf-8")
+        self.route("implementer")
+        sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+        self.assertEqual(sent.count(router.IMPLEMENTER_REPORTING_POLICY), 1)
+        self.assertTrue(sent.endswith(prompt))
+
     def test_warm_reuse_is_scoped_and_does_not_refresh_profiles(self):
         first = self.route("reader")
         self.prompt.write_text("Follow-up with a new question", encoding="utf-8")
         self.assertEqual(self.route("reader")["agent"], first["agent"])
-        self.assertEqual(self.paseo.steps("send_agent_prompt")[1]["activeTurnBehavior"], "queue")
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[1]["activeTurnBehavior"], "steer")
         self.assertEqual(len(self.paseo.steps("list_profiles")), 1)
         other_caller = "00000000-0000-4000-8000-000000000002"
         self.paseo.agents[other_caller] = dict(

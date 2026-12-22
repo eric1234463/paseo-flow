@@ -70,10 +70,17 @@ class Transport(unittest.TestCase):
 
     def test_send_requires_matching_target_and_positive_acknowledgement(self):
         for status in ("sent", "queued"):
-            with patch.object(t, "_cli", return_value=dict(agentId="id", status=status)):
-                self.assertTrue(
-                    t.call("send_agent_prompt", agentId="id", prompt="hello")["success"]
-                )
+            for override in (None, "steer", "queue"):
+                with self.subTest(status=status, override=override), patch.object(
+                    t, "_cli", return_value=dict(agentId="id", status=status)
+                ) as cli:
+                    options = {"activeTurnBehavior": override} if override else {}
+                    self.assertEqual(
+                        t.call("send_agent_prompt", agentId="id", prompt="hello", **options),
+                        {"success": True, "deliveryStatus": status},
+                    )
+                    args = cli.call_args.args
+                    self.assertEqual(args[args.index("--behavior") + 1], override or "steer")
         for result in (
             dict(agentId="other", status="queued"),
             dict(status="sent"),
