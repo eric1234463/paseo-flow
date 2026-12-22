@@ -193,6 +193,7 @@ Preview the next request before proceeding.
 - Run only in a trusted local account. Processes with access to that account can modify router files and environment variables. Parent checks help prevent accidental misrouting. They do not isolate hostile processes.
 - The transport uses the installed app's internal client and reads the local subscription database in read-only mode. App layout and database changes can break this integration. Remote daemons and other platforms have not been validated.
 - Use one router per task. Independent installations with separate journals cannot deduplicate each other's deliveries.
+- Equivalent `PASEO_HOME` paths share routing state. New work in the default home uses the implicit journal. Existing work in the explicit default journal keeps its receipts there. If a related older journal has an unclassified home, check its receipts and the actual delivery in Paseo before retrying. Flow preserves these journals for reconciliation.
 
 ## Reviewer and implementer collaboration
 

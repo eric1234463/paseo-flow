@@ -2137,19 +2137,25 @@ def summary(profile, names, settings):
     return out
 
 
-def _home_journal_stems():
-    host, home = os.getenv("PASEO_HOST"), os.getenv("PASEO_HOME")
-    current = digest(host, home)
-    default = str(Path.home() / ".paseo")
-    other = digest(host, default if home is None else None) if home in (None, default) else None
-    return current, other
+def _home_journals():
+    host, supplied = os.getenv("PASEO_HOST"), os.getenv("PASEO_HOME")
+    default_path = Path.home() / ".paseo"
+    default = str(default_path.resolve())
+    home = str(Path(supplied).expanduser().resolve()) if supplied else default
+    binding = [host, home]
+    if home != default:
+        return digest(host, home), None, binding
+    implicit, explicit = digest(host, None), digest(host, str(default_path))
+    # Prefer the implicit default for new work and keep the explicit default
+    # available for work already journaled there.
+    return implicit, explicit, binding
 
 
-def routing_stem(directory, args, *, policy=None, load_json_fn=None):
+def routing_stem(directory, args, *, policy=None, load_json_fn=None, journals=None):
     """Follow the creator's journal when Paseo exports its implicit default home."""
     p = policy or DEFAULT_POLICY
     reader = load_json_fn or load_json
-    current, other = _home_journal_stems()
+    current, other, _ = journals if journals is not None else _home_journals()
     if (
         other is None
         or args.command not in {"dispatch", "recover"}
@@ -2166,6 +2172,64 @@ def routing_stem(directory, args, *, policy=None, load_json_fn=None):
     if caller in local.get("dispatchRecords", {}) or caller in local.get("workers", ()):
         raise Blocked("ambiguous caller across default Paseo home journals")
     return other
+
+
+def _check_journal_binding(state, binding):
+    if not isinstance(state, dict) or ("journalHome" in state and state["journalHome"] != binding):
+        raise Blocked("routing journal home does not match the selected Paseo home")
+
+
+def _has_task_receipts(state, key):
+    task = state.get("tasks", {}).get(key, {})
+    return bool(task.get("pending") or any(task.get("frames", {}).values()))
+
+
+def _check_unclassified_journals(directory, reader, known, binding, args, *, pairs=(), task_key=None):
+    """Opaque legacy stems cannot establish ownership from their filename."""
+    caller = os.getenv("PASEO_AGENT_ID") or args.session
+    agents = {caller}
+    tasks = set()
+    pair_id = None
+    if args.command == "collab":
+        pair_id = getattr(args, "pair", None)
+        if args.collab_action == "pair":
+            agents.update((args.implementer, args.reviewer))
+            tasks.update((args.task, args.review_task))
+        for pair in pairs:
+            agents.update((pair["implementer"], pair["reviewer"], pair["root"]))
+            tasks.update((pair["task"], pair["reviewTask"]))
+    keys = {digest(args.workspace, task) for task in tasks}
+    if task_key is not None:
+        keys.add(task_key)
+    for path in directory.glob("*.json"):
+        if path.stem in known or not HEX64_RE.fullmatch(path.stem):
+            continue
+        state = reader(path, {})
+        owner = state.get("journalHome")
+        if (
+            isinstance(owner, list) and len(owner) == 2 and isinstance(owner[1], str) and owner != binding
+            and (
+                path.stem == digest(*owner)
+                or (owner[1] == str((Path.home() / ".paseo").resolve()) and path.stem in (
+                    digest(owner[0], None), digest(owner[0], str(Path.home() / ".paseo")),
+                ))
+            )
+        ):
+            # A stamped journal outside the selected family belongs to a different home or host.
+            continue
+        legacy_pairs = state.get("collabPairs", {})
+        if (
+            agents.intersection(state.get("dispatchRecords", {}))
+            or agents.intersection(state.get("workers", ()))
+            or any(_has_task_receipts(state, key) for key in keys)
+            or pair_id in legacy_pairs
+            or any(
+                pair["workspace"] == args.workspace
+                and agents.intersection((pair["implementer"], pair["reviewer"]))
+                for pair in legacy_pairs.values()
+            )
+        ):
+            raise Blocked("related receipts in an unclassified Paseo home journal; reconcile before retrying")
 
 
 def _shared_nested_caller(path, args, *, policy=None, load_json_fn=None):
@@ -2328,28 +2392,20 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
             and args.role in resident_cfg.roles
         )
         diagnostic = args.command in p.diagnostic_commands
+        journals = _home_journals()
+        current, other, binding = journals
+        known = {stem for stem in (current, other) if stem is not None}
+        dispatch = args.command in {"dispatch", "recover"}
+        routed_key = None
+        if dispatch:
+            task = resident_cfg.normalize_task(args.task) if is_resident else args.task
+            routed_key = digest(args.workspace, task)
         with ExitStack() as stack:
-            alternate_state = None
-            if collaboration:
-                current, other = _home_journal_stems()
-                stems = sorted((current, other)) if other is not None else [current]
-                # Take the same exclusive locks used by dispatch before reading either journal.
-                for journal in stems:
-                    lock = stack.enter_context((directory / f"{journal}.lock").open("a"))
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                states = {journal: reader(directory / f"{journal}.json", {}) for journal in stems}
-                stem = collab.journal_stem(args, states, current)
-                state = states[stem]
-                if other is not None:
-                    alternate_state = states[other if stem == current else current]
-                path = directory / f"{stem}.json"
-                nested_caller = None
-            else:
-                stem = routing_stem(directory, args, policy=p, load_json_fn=reader)
-                path = directory / f"{stem}.json"
-                nested_caller = None if is_resident or diagnostic else _shared_nested_caller(
-                    path, args, policy=p, load_json_fn=reader,
-                )
+            stem = routing_stem(directory, args, policy=p, load_json_fn=reader, journals=journals)
+            path = directory / f"{stem}.json"
+            nested_caller = None if is_resident or not dispatch else _shared_nested_caller(
+                path, args, policy=p, load_json_fn=reader,
+            )
             if is_resident:
                 # Serialize aliases before inventory discovery, including across host spellings.
                 lock_file = resident_cfg.lock_name(
@@ -2368,12 +2424,51 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                     (directory / f"task-{stem}-{digest(args.workspace, args.task)}.lock").open("a")
                 )
                 fcntl.flock(task_lock, fcntl.LOCK_EX)
-            # Diagnostic commands read an atomic snapshot without holding up deliveries.
-            if not collaboration:
-                if not diagnostic:
-                    host_lock = stack.enter_context((directory / f"{stem}.lock").open("a"))
-                    fcntl.flock(host_lock, fcntl.LOCK_SH if nested_caller else fcntl.LOCK_EX)
-                state = reader(path, {})
+            selected = known if collaboration or dispatch else {stem}
+            # Both aliases are sampled under the same lock order as collaboration.
+            # Delegated dispatches retain shared locks and per-caller/task isolation.
+            if not diagnostic:
+                for journal in sorted(selected):
+                    lock = stack.enter_context((directory / f"{journal}.lock").open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_SH if nested_caller else fcntl.LOCK_EX)
+            states = {journal: reader(directory / f"{journal}.json", {}) for journal in selected}
+            for snapshot in states.values():
+                _check_journal_binding(snapshot, binding)
+            alternate_state = None
+            if collaboration:
+                stem = collab.journal_stem(args, states, current)
+                if other is not None:
+                    alternate_state = states[other if stem == current else current]
+            elif dispatch and other is not None:
+                if nested_caller:
+                    if routing_stem(directory, args, policy=p, load_json_fn=reader, journals=journals) != stem:
+                        raise Blocked("delegating caller journal changed before routing")
+                    if any(
+                        _has_task_receipts(snapshot, routed_key)
+                        for journal, snapshot in states.items() if journal != stem
+                    ):
+                        raise Blocked("delegated task receipts conflict across default Paseo home journals")
+                else:
+                    owners = [
+                        journal for journal, snapshot in states.items() if _has_task_receipts(snapshot, routed_key)
+                    ]
+                    if len(owners) > 1:
+                        raise Blocked("task receipts conflict across default Paseo home journals")
+                    stem = owners[0] if owners else stem
+            path = directory / f"{stem}.json"
+            state = states[stem]
+            if collaboration and args.collab_action != "close":
+                pairs = state.get("collabPairs", {})
+                pair_id = getattr(args, "pair", None)
+                if args.collab_action == "status" and pair_id is None:
+                    ids = collab.active_pair_ids(pairs, args.workspace, collab.caller_id(args))
+                else:
+                    ids = [pair_id] if pair_id in pairs else []
+                _check_unclassified_journals(
+                    directory, reader, known, binding, args, pairs=(pairs[i] for i in ids),
+                )
+            elif args.command in {"dispatch", "recover"}:
+                _check_unclassified_journals(directory, reader, known, binding, args, task_key=routed_key)
             session_key = digest(args.session, nested_caller) if nested_caller else None
             task_key = digest(args.workspace, args.task) if nested_caller else None
             baseline = (
@@ -2383,6 +2478,8 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
             )
 
             def atomic_write(payload):
+                _check_journal_binding(payload, binding)
+                payload["journalHome"] = binding
                 temp = directory / uuid4().hex
                 try:
                     with temp.open("x", encoding="utf-8") as stream:

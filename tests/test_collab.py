@@ -297,15 +297,102 @@ class CollaborationTests(unittest.TestCase):
         self.send(pair, self.reviewer, "finding", "old-binding", ok=False)
         self.assertEqual(len(self.paseo.steps("send_agent_prompt")), before)
 
+    def test_trailing_slash_delta_invalidates_original_pair(self):
+        pair = self.pair()["pairId"]
+        with patch.dict(os.environ, {"PASEO_HOME": f"{Path.home()}/.paseo/"}):
+            self.dispatch("diff-review-agent", "review", "--frame", "branch@one", "--delta", "1",
+                          "--full-prompt-file", str(self.brief))
+        before = len(self.paseo.steps("send_agent_prompt"))
+        self.send(pair, self.reviewer, "finding", "old-binding", ok=False)
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), before)
+
+    def test_equivalent_paths_reuse_dispatch_and_collaboration_journal(self):
+        pair = self.pair()["pairId"]
+        home = Path.home() / ".paseo"
+        link = self.directory / "home-link"
+        link.symlink_to(home, target_is_directory=True)
+        before = len(self.paseo.steps("send_agent_prompt"))
+        for spelling in (str(home), f"{home}/", f"{home}/.", "~/.paseo", os.path.relpath(home), str(link)):
+            with self.subTest(spelling=spelling), patch.dict(os.environ, {"PASEO_HOME": spelling}):
+                dispatch = self.dispatch("diff-review-agent", "review", "--frame", "branch@one")
+                self.assertEqual((dispatch["action"], dispatch["agent"]), ("already-sent", self.reviewer))
+                self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), before)
+
+    def test_legacy_explicit_default_pair_is_invalidated_by_unset_delta(self):
+        original, _ = self.journal()
+        default = str(Path.home() / ".paseo")
+        explicit = original.with_name(f"{router.digest(None, default)}.json")
+        original.rename(explicit)
+        with patch.dict(os.environ, {"PASEO_HOME": default}):
+            pair = self.pair()["pairId"]
+            self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
+        self.dispatch("diff-review-agent", "review", "--frame", "branch@one", "--delta", "1")
+        before = len(self.paseo.steps("send_agent_prompt"))
+        self.send(pair, self.reviewer, "finding", "old-binding", ok=False)
+        with patch.dict(os.environ, {"PASEO_HOME": f"{default}/."}):
+            self.send(pair, self.reviewer, "finding", "old-binding", ok=False)
+        self.assertFalse(original.exists())
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), before)
+
+    def test_opaque_legacy_alias_blocks_dispatch_and_send_without_rewriting_receipts(self):
+        pair = self.pair()["pairId"]
+        path, snapshot = self.journal()
+        snapshot.pop("journalHome")
+        snapshot.pop("collabPairs")
+        old_stem = router.digest(None, f"{Path.home()}/.paseo/")
+        legacy = path.with_name(f"{old_stem}.json")
+        legacy.write_text(json.dumps({"tasks": {router.digest("work", "other"): {"pending": {"stage": "send"}}}}))
+        self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
+        raw = json.dumps(snapshot)
+        legacy.write_text(raw)
+        before = len(self.paseo.steps("send_agent_prompt"))
+        result = self.send(pair, self.reviewer, "finding", "conflict", ok=False)
+        self.assertIn("unclassified Paseo home journal", result["reason"])
+        result = self.dispatch("diff-review-agent", "review", "--frame", "branch@one", ok=False)
+        self.assertIn("unclassified Paseo home journal", result["reason"])
+        self.assertEqual(legacy.read_text(), raw)
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), before)
+        self.call("close", self.root, "--pair", pair)
+
+    def test_distinct_homes_are_isolated_and_custom_alias_replays(self):
+        pair = self.pair()["pairId"]
+        custom = self.directory / "custom-home"
+        alias = self.directory / "custom-alias"
+        alias.symlink_to(custom, target_is_directory=True)
+        other_daemon = UUIDPaseo()
+        other_daemon.agents[self.root] = dict(self.paseo.agents[self.root])
+        other_daemon.add("Reviewer", "codex", "review-example")
+        self.transport = other_daemon
+        with patch.dict(os.environ, {"PASEO_HOME": str(custom)}):
+            self.call("status", self.reviewer, "--pair", pair, ok=False)
+            self.dispatch("diff-review-agent", "review", "--frame", "branch@one")
+        before = len(other_daemon.steps("send_agent_prompt"))
+        with patch.dict(os.environ, {"PASEO_HOME": f"{alias}/"}):
+            dispatch = self.dispatch("diff-review-agent", "review", "--frame", "branch@one")
+            self.assertEqual(dispatch["action"], "already-sent")
+        self.assertEqual(len(other_daemon.steps("send_agent_prompt")), before)
+        self.transport = self.paseo
+        self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
+
     def test_alternate_home_distinguishes_other_frame_from_pending_dispatch(self):
         pair = self.pair()["pairId"]
-        with patch.dict(os.environ, {"PASEO_HOME": str(Path.home() / ".paseo")}):
-            self.dispatch("diff-review-agent", "review", "--frame", "branch@other")
-            self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
-            self.paseo.timeout = "send_agent_prompt"
-            self.dispatch("diff-review-agent", "review", "--frame", "branch@one", "--delta", "1",
-                          "--full-prompt-file", str(self.brief), ok=False)
-            self.paseo.timeout = None
+        review = self.dispatch("diff-review-agent", "review", "--frame", "branch@other")["agent"]
+        primary, journal = self.journal()
+        explicit = primary.with_name(f"{router.digest(None, str(Path.home() / '.paseo'))}.json")
+        task = router.digest("work", "review")
+        record = journal["dispatchRecords"].pop(review)
+        scope = record["labels"][router.SCOPE]
+        frame = journal["tasks"][task]["frames"].pop(scope)
+        journal["workers"].remove(review)
+        primary.write_text(json.dumps(journal))
+        old_state = {"tasks": {task: {"frames": {scope: frame}}},
+                     "dispatchRecords": {review: record}, "workers": [review]}
+        explicit.write_text(json.dumps(old_state))
+        self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
+        old_state["tasks"][task]["pending"] = {"stage": "send", "owner": self.root}
+        explicit.write_text(json.dumps(old_state))
+        self.dispatch("diff-review-agent", "review", "--frame", "branch@one", ok=False)
         result = self.send(pair, self.reviewer, "finding", "while-pending", ok=False)
         self.assertIn("unresolved dispatch", result["reason"])
 
