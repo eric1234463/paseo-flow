@@ -129,8 +129,13 @@ created with the current fixed rules. When that evidence is missing or
 no longer matches, the brief carries the full current guard, including the
 Implementer reporting policy where applicable. Delegation scope and resident
 turn permissions are evaluated for each send, including after recovery.
-Only standalone directives outside examples count toward the launch rules.
-Proofs created before this composition check use the full per-turn guard.
+The launcher installs its fixed rules at the start of the system prompt.
+For a profile that already includes managed rules, place their exact text
+at the start, with one blank line between paragraphs and no heading,
+quote, or code fence. The launcher also recognizes a trailing reporting
+paragraph after plain profile prose. The role override and per-turn data
+are carried through without scanning them for duplicate directives.
+Proofs from older launch formats use the full per-turn guard.
 
 Implementers work independently without routine progress, acknowledgements,
 or reports of self-resolvable failures. Escalate only a needed decision or

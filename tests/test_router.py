@@ -298,7 +298,7 @@ class RoutingTests(unittest.TestCase):
         first = self.route("Explore")
         self.assertEqual(first["profile"], "Saved in UI")
         launch = self.paseo.steps("create_agent")[0]["settings"]["systemPrompt"]
-        self.assertTrue(launch.startswith("Read role body\n\n"))
+        self.assertTrue(launch.endswith("\n\nRead role body"))
         self.assertIn(router.READ_ONLY, launch)
         self.config.write_text("{}", encoding="utf-8")
         del next(iter(self.state["sessions"].values()))["profiles"]
@@ -423,7 +423,8 @@ class RoutingTests(unittest.TestCase):
         launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
         self.assertEqual(launch.count(router.IMPLEMENTER_REPORTING_POLICY), 1)
         self.assertNotIn(router.IMPLEMENTER_REPORTING_POLICY, sent)
-        self.assertTrue(sent.endswith("Do not change the supplied brief."))
+        self.assertEqual(sent.splitlines()[0], "Do not change the supplied brief.")
+        self.assertEqual(sent.count("Do not change the supplied brief."), 1)
 
     def test_launch_read_only_rule_is_not_satisfied_by_examples(self):
         rule = router.READ_ONLY
@@ -434,7 +435,59 @@ class RoutingTests(unittest.TestCase):
         )
         self.review()
         launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
-        self.assertTrue(launch.endswith(f"\n\n{rule}"))
+        self.assertTrue(launch.startswith(f"{router.LEAF}\n\n{rule}\n\n"))
+
+    def test_outer_fence_with_nested_markers_cannot_supply_launch_rules(self):
+        rule = router.READ_ONLY
+        for fence, marker in (("```", "> ```"), ("```", "- ```"), ("~~~~", "1. ~~~~")):
+            with self.subTest(marker=marker):
+                example = f"{fence}md\n{marker}\n\n{rule}\n\n{fence}"
+                self.config.write_text(json.dumps({"testMarker": marker}), encoding="utf-8")
+                self.paseo.profiles["Reviewer"]["systemPrompt"] = example
+                child = self.review("--refresh", task=marker)["agent"]
+                launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
+                self.assertIn(example, launch)
+                self.assertEqual(launch.count(rule), 2)
+                self.assertIn("launchRules", self.state["dispatchRecords"][child])
+
+    def test_html_and_markdown_policy_data_are_opaque_in_body_and_turn(self):
+        reporting = router.IMPLEMENTER_REPORTING_POLICY
+        for opening, closing in (
+            ("<blockquote>", "</blockquote>"),
+            ('<DIV class="example">', "</DIV>"),
+            ("```md\n> ```", "```"),
+        ):
+            with self.subTest(opening=opening):
+                data = f"{opening}\n\n{reporting}\n\n{closing}\n"
+                prompt = f"TASK-42｜Check the example\n{data}"
+                resident = router.ResidentPolicy(
+                    roles=frozenset({"implementer"}), scope_role="resident-implementer",
+                    profile_name="Implementer", normalize_task=lambda task: task,
+                    reject_non_resident_task=lambda task: None, find_candidate=None, lock_name=None,
+                    turn_prompt=lambda role: (data, None),
+                )
+                policy = replace(router.DEFAULT_POLICY, resident=resident, split_guard_fn=lambda *a, **k: (
+                    router.LEAF, data,
+                ))
+                args = cli.parser().parse_args(["dispatch", "implementer", "--workspace", "ws", "--task", "task"])
+                brief = router.build_brief(args, False, prompt, None, True, policy=policy)
+                self.assertTrue(brief.endswith(data))
+                self.assertEqual(brief.count(data), 3)
+                self.assertEqual(brief.count(reporting), 4)
+
+    def test_only_known_profile_prefix_and_plain_legacy_policy_are_deduplicated(self):
+        reporting = router.IMPLEMENTER_REPORTING_POLICY
+        example = f"<blockquote>\n\n{reporting}\n\n</blockquote>"
+        static = f"{reporting}\n\n{router.LEAF}"
+        for profile_text, expected_profile in (
+            (f"{static}\n\n{example}", example),
+            (f"Plain profile guidance\n\n{reporting}", "Plain profile guidance"),
+            (f"1. Example\n\n{reporting}", f"1. Example\n\n{reporting}"),
+        ):
+            with self.subTest(profile=profile_text):
+                override = f"Role reference\n\n{example}"
+                settings = router.launch_settings({"systemPrompt": profile_text}, override, static=static)
+                self.assertEqual(settings["systemPrompt"], f"{static}\n\n{expected_profile}\n\n{override}")
 
     def test_launch_proof_requires_effective_composed_rules(self):
         rule = router.READ_ONLY
@@ -637,7 +690,7 @@ class RoutingTests(unittest.TestCase):
 
         labels[router.REQUEST] = creation_attempt
         self.state["dispatchRecords"][child]["launchRules"] = router.digest(
-            "launch-rules-v1", roles[0], labels[router.SCOPE], "ws", self.caller,
+            "resident-launch-rules-v2", resident.scope_role, labels[router.SCOPE], "ws", self.caller,
             child, profile, creation_attempt, static,
         )
         _, message = dispatch(roles[1], "Verify a preexisting launch proof")
@@ -712,7 +765,7 @@ class RoutingTests(unittest.TestCase):
                 modeId="auto-review",
                 thinkingOptionId="high",
                 features={"fast_mode": True},
-                systemPrompt=f"default\n\nExact role body\n\n{router.LEAF}\n\n{router.READ_ONLY}",
+                systemPrompt=f"{router.LEAF}\n\n{router.READ_ONLY}\n\ndefault\n\nExact role body",
             ),
         )
         self.assertNotIn("initialPrompt", launch)

@@ -500,72 +500,50 @@ def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegate
     return guard
 
 
-def directive_blocks(text):
-    """Yield standalone Markdown paragraphs outside quoted or fenced examples."""
-    fence = None
-    comment = False
-    literal = None
-    introduced = False
-    start = 0
-    for boundary in re.finditer(r"\r?\n(?:[ \t]*\r?\n)+|\Z", text):
-        block = text[start:boundary.start()]
-        paragraph = block.lstrip("\r\n")
-        eligible = not (
-            fence or comment or literal or introduced or paragraph.startswith((" ", "\t", ">"))
-        )
-        for line in block.splitlines():
-            marker = re.match(r"[ \t]*(?:>\s*|(?:[-+*]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$", line)
-            if literal:
-                eligible = False
-                if literal in line.lower():
-                    literal = None
-            elif fence or marker:
-                eligible = False
-                if marker:
-                    run, tail = marker.groups()
-                    if not fence and not comment:
-                        fence = run
-                    elif fence and run.startswith(fence) and not tail.strip():
-                        fence = None
-            elif comment or "<!--" in line:
-                eligible = False
-                comment = line.rfind("<!--") > line.rfind("-->") if "<!--" in line else "-->" not in line
-            else:
-                tag = re.match(r"\s*<(pre|code|script|style|textarea)(?:\s|>)", line, re.IGNORECASE)
-                if tag:
-                    eligible = False
-                    close = f"</{tag[1].lower()}>"
-                    literal = None if close in line.lower() else close
-        if eligible and paragraph.strip():
-            yield start, boundary.start(), paragraph.replace("\r\n", "\n").rstrip()
-        introduced = block.rstrip().endswith(":")
-        start = boundary.end()
-
-
-def remove_directive(text, rule):
-    matches = [(start, end) for start, end, block in directive_blocks(text) if block == rule]
-    if not matches:
+def after_leading_rule(text, rule):
+    rest = text.removeprefix(rule)
+    if rest == text:
         return text
-    kept = []
-    cursor = 0
-    separator = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
-    for start, end in matches:
-        before = text[cursor:start]
-        after = separator.match(text, end)
-        if after:
-            cursor = after.end()
-        else:
-            if end == len(text):
-                before = re.sub(separator.pattern + r"\Z", "", before)
-            cursor = end
-        kept.append(before)
-    kept.append(text[cursor:])
-    return "".join(kept)
+    if rest in ("", "\n", "\r\n"):
+        return ""
+    for separator in ("\n\n", "\r\n\r\n"):
+        if rest.startswith(separator):
+            return rest[len(separator):]
+    return text
+
+
+def unmanaged_profile_prompt(text, static):
+    managed = set(static.split("\n\n")) | {IMPLEMENTER_REPORTING_POLICY}
+    managed.discard("")
+    while True:
+        paragraph = re.split(r"\r?\n\r?\n", text, maxsplit=1)[0].rstrip("\r\n")
+        if paragraph.replace("\r\n", "\n") not in managed:
+            break
+        text = after_leading_rule(text, paragraph)
+
+    # Older profiles may end with the reporting paragraph after plain prose.
+    prose, separator, last = text.rpartition("\n\n")
+    if separator and last.rstrip("\r\n") == IMPLEMENTER_REPORTING_POLICY and all(
+        re.fullmatch(r"\w[\w .,!?…’'()/，。！？、-]*", line)
+        and not re.match(r"\d+[.)](?:\s|$)", line)
+        for line in prose.splitlines() if line
+    ):
+        return prose
+    return text
+
+
+def top_level_rules(static):
+    # The adapter declares rules as trusted text. Leave ambiguous formatting in the turn.
+    return not re.search(
+        r"<!--|(?m:^[ ]{4}|^[ \t]*\t|^[ \t]*(?:(?:[-+*]|\d+[.)])\s+)*(?:`{3,}|~{3,}|[<>]))",
+        static,
+    )
 
 
 def fixed_rules_installed(system, static):
-    installed = {block for _, _, block in directive_blocks(system)}
-    return all(not rule or rule in installed for rule in static.split("\n\n"))
+    return top_level_rules(static) and (
+        not static or system == static or system.startswith(static + "\n\n")
+    )
 
 
 def guard_parts(role, review, *, workspace=None, task=None, caller=None, delegated=False,
@@ -621,10 +599,9 @@ def guard_parts(role, review, *, workspace=None, task=None, caller=None, delegat
             static += "\n\n" + READ_ONLY + "\n\nReturn at most 8 lines with evidence anchors and gaps."
         elif review:
             static += "\n\n" + READ_ONLY
-    static = remove_directive(static, IMPLEMENTER_REPORTING_POLICY).strip("\r\n")
+    static = unmanaged_profile_prompt(static, "").strip("\r\n")
     if reporting:
-        static = "\n\n".join(filter(None, (static, reporting)))
-        dynamic = remove_directive(dynamic, reporting)
+        static = "\n\n".join(filter(None, (reporting, static)))
     return static, dynamic
 
 
@@ -643,6 +620,15 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
     turn_text = None
     if resident and p.resident.turn_prompt is not None:
         turn_text, _ = p.resident.turn_prompt(args.role)
+
+    reporting = ""
+    if args.role in IMPLEMENTER_ROLES | p.delegating_implementers:
+        reporting = IMPLEMENTER_REPORTING_POLICY
+        static = after_leading_rule(static, reporting)
+        # Accept only the old exact reporting prefix, before any task content.
+        legacy_body = after_leading_rule(prompt, reporting)
+        if legacy_body.strip():
+            prompt = legacy_body
 
     lines = prompt.splitlines(keepends=True)
     index, first = next((i, line) for i, line in enumerate(lines) if line.strip())
@@ -668,14 +654,6 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
         elif standalone:
             body = remaining.lstrip("\r\n")
 
-    reporting = ""
-    if args.role in IMPLEMENTER_ROLES | p.delegating_implementers:
-        reporting = IMPLEMENTER_REPORTING_POLICY
-        static = remove_directive(static, reporting)
-        body = remove_directive(body, reporting)
-        if turn_text:
-            turn_text = remove_directive(turn_text, reporting)
-
     return "\n\n".join(filter(None, (
         headline, dynamic, None if static_at_launch else static, turn_text,
         None if static_at_launch else reporting, body,
@@ -699,17 +677,13 @@ def launch_settings(profile, override, *, static=None):
     else:
         if profile_prompt is not None and not isinstance(profile_prompt, str):
             raise Blocked("invalid profile systemPrompt")
-        # Keep a single canonical copy for Implementers, including migrated profiles.
-        sources = [remove_directive(text, IMPLEMENTER_REPORTING_POLICY)
-                   for text in (profile_prompt, override) if text]
-        system = "\n\n".join(filter(None, dict.fromkeys(sources)))
-        installed = {block for _, _, block in directive_blocks(system)}
-        missing = "\n\n".join(dict.fromkeys(
-            rule for rule in static.split("\n\n") if rule and rule not in installed
-        ))
-        combined = "\n\n".join(filter(None, (system, missing)))
-        # An unfinished example in a source can absorb appended text.
-        system = combined if fixed_rules_installed(combined, static) else "\n\n".join(filter(None, (missing, system)))
+        prefix = static
+        if not top_level_rules(prefix):
+            reporting = IMPLEMENTER_REPORTING_POLICY
+            prefix = reporting if after_leading_rule(static, reporting) != static else ""
+        profile_text = unmanaged_profile_prompt(profile_prompt or "", prefix)
+        sources = dict.fromkeys(filter(None, (profile_text, override)))
+        system = "\n\n".join(filter(None, (prefix, *sources)))
     if system:
         settings["systemPrompt"] = system
     return settings
@@ -1488,7 +1462,7 @@ class Router:
         share_resident_rules = is_resident and args.role not in p.delegating_implementers
 
         def launch_proof(choice, static, creation_attempt):
-            version = "resident-launch-rules-v2" if share_resident_rules else "launch-rules-v2"
+            version = "resident-launch-rules-v3" if share_resident_rules else "launch-rules-v3"
             role = role_scope if share_resident_rules else args.role
             return digest(version, role, scope, args.workspace, caller,
                           choice["agent"], choice["profile"], creation_attempt, static)
