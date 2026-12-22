@@ -283,7 +283,10 @@ receipt before retrieving evidence. The response carries evidence within the
 existing task scope. The journal records delivery uncertainty before sending,
 and a fresh root authorization is required for another lookup. While a lookup
 is active, ordinary resident deliveries may queue but cannot steer into the
-isolated read turn.
+isolated read turn. A confirmed queue receipt for the same resident preserves
+the read binding while its original turn is current. An immediate delivery
+or a changed turn invalidates that binding. Expiry is checked after live
+verification and immediately before a dispatch or a lookup effect.
 
 ## Using the core from a local launcher
 

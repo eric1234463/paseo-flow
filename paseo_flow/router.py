@@ -743,6 +743,7 @@ class Router:
         self.state = state
         self.persist = persist
         self.now = time.time() if now is None else now
+        self.current_time = time.time if now is None else lambda: self.now
         self._delegated = None
         self._require_delegated = require_delegated
         self.policy = policy or DEFAULT_POLICY
@@ -1398,15 +1399,38 @@ class Router:
         if self._require_delegated and expected_delegated is None:
             raise Blocked("nested shared dispatch requires a verified delegating caller")
 
+        turn_bound = expected_delegated is not None and args.role in p.turn_bound_roles
+        grant_at = None
+
         def check_turn_grant(inventory):
-            if expected_delegated is None or args.role not in p.turn_bound_roles:
+            nonlocal grant_at
+            if not turn_bound:
                 return
             from .collab import verify_turn_grant
 
             if not args.await_notify and cancel_subscription is None:
                 raise Blocked("turn-bound delegation requires --await-notify")
-            verify_turn_grant(self, expected_delegated, inventory, token=getattr(args, "grant", None),
-                              role=args.role)
+            grant_at = verify_turn_grant(
+                self, expected_delegated, inventory, token=getattr(args, "grant", None), role=args.role,
+            )
+
+        def check_grant_time():
+            if grant_at is not None:
+                collab.check_turn_expiry(self, grant_at)
+
+        def persist_before_dispatch(previous_pending):
+            self.persist()
+            try:
+                check_grant_time()
+            except Blocked:
+                # The wire call was never attempted. Preserve the verified
+                # unsent checkpoint rather than manufacture an uncertain send.
+                if previous_pending is None:
+                    task.pop("pending", None)
+                else:
+                    task["pending"] = previous_pending
+                self.persist()
+                raise
 
         check_turn_grant(verified_agents)
         session_input = (
@@ -1441,10 +1465,12 @@ class Router:
         role_scope = resident_cfg.scope_role if is_resident else args.role
         scope = digest(session, task_key, role_scope, args.frame, override)
         pending = task.get("pending") if isinstance(task, dict) else None
+        isolated_resident = False
         if is_resident and p.lookup_scope_fn is not None:
             from .lookup import requires_queue
 
-            if requires_queue(self.state, args.workspace, args.task, caller):
+            isolated_resident = requires_queue(self.state, args.workspace, args.task, caller)
+            if isolated_resident:
                 if requested_behavior == "steer":
                     raise Blocked("use queue delivery while the resident has an isolated lookup")
                 requested_behavior = "queue"
@@ -1708,7 +1734,9 @@ class Router:
                     **meta,
                 }
                 self.persist()
-                if self.call("is_subscribed", caller=caller, agent=choice["agent"]) is not True:
+                subscribed = self.call("is_subscribed", caller=caller, agent=choice["agent"]) is True
+                check_grant_time()
+                if not subscribed:
                     return {
                         **choice,
                         "action": "subscribe",
@@ -1716,12 +1744,16 @@ class Router:
                         "handoff": {"tool": "subscribe_agent", "agentId": choice["agent"]},
                     }
             if not creating and not resume and ops.syncable(args.role, choice["profile"], policy=p):
-                changed = ops.sync(self, args, caller, choice["agent"], labels, current, policy=p)
+                options = (
+                    {"before_change": lambda: check_turn_grant(self.agents(args.workspace))} if turn_bound else {}
+                )
+                changed = ops.sync(self, args, caller, choice["agent"], labels, current, policy=p, **options)
                 if changed:
-                    if (
-                        args.await_notify
-                        and self.call("is_subscribed", caller=caller, agent=choice["agent"]) is not True
-                    ):
+                    subscribed = not args.await_notify or self.call(
+                        "is_subscribed", caller=caller, agent=choice["agent"],
+                    ) is True
+                    check_grant_time()
+                    if not subscribed:
                         return {
                             **choice,
                             "action": "subscribe",
@@ -1740,8 +1772,9 @@ class Router:
                         self._require_delegated and self._delegated is None
                     ):
                         raise Blocked("caller delegation state changed before delivery")
-                    if expected_delegated is not None and args.role in p.turn_bound_roles:
-                        check_turn_grant(self.agents(args.workspace))
+            if turn_bound:
+                check_turn_grant(self.agents(args.workspace))
+            previous_pending = task.get("pending")
             task["pending"] = {
                 "stage": "send",
                 "owner": caller,
@@ -1752,7 +1785,7 @@ class Router:
                 "choice": choice.copy(),
                 **meta,
             }
-            self.persist()
+            persist_before_dispatch(previous_pending)
             grant = None
             if delegable and p.turn_bound_roles and args.await_notify and behavior == "queue":
                 grant = uuid4().hex
@@ -1763,6 +1796,7 @@ class Router:
                     + grant + ". A queued or superseded delivery cannot use this grant."
                     + f"\nPaseo Flow turn confirmation: {grant}"
                 )
+            issued_at = self.current_time() if grant else None
             try:
                 sent = self.call(
                     "send_agent_prompt",
@@ -1781,6 +1815,8 @@ class Router:
                 ) from None
             if sent.get("deliveryStatus") in ("sent", "queued"):
                 choice["deliveryStatus"] = sent["deliveryStatus"]
+            if isolated_resident and behavior == "queue" and choice.get("deliveryStatus") == "queued":
+                choice["activeTurnBehavior"] = behavior
             if grant and choice.get("deliveryStatus") == "sent":
                 from .collab import confirms_turn, user_message_marker
 
@@ -1789,9 +1825,10 @@ class Router:
                 except (Blocked, OSError, RuntimeError, ValueError):
                     marker = None
                 if (marker is not None and marker != verified_row.get("lastUserMessageAt")
-                        and confirms_turn(self, choice["agent"], digest(grant))):
+                        and confirms_turn(self, choice["agent"], digest(grant))
+                        and 0 <= self.current_time() - issued_at < TTL):
                     choice["turnGrant"] = {"tokenHash": digest(grant), "message": marker,
-                                           "at": self.now, "roles": sorted(p.turn_bound_roles)}
+                                           "at": issued_at, "roles": sorted(p.turn_bound_roles)}
             if creating and static_at_launch:
                 record["launchRules"] = proof
             self.complete(
@@ -2065,6 +2102,9 @@ class Router:
 
         if not caller:
             raise Blocked("real dispatch requires a verified caller agent")
+        if turn_bound:
+            check_turn_grant(self.agents(args.workspace))
+        previous_pending = task.get("pending")
         task["pending"] = {
             "stage": "create",
             "owner": caller,
@@ -2077,7 +2117,7 @@ class Router:
             "retired": sorted(retired),
             "choice": choice.copy(),
         }
-        self.persist()
+        persist_before_dispatch(previous_pending)
         try:
             create_args = dict(
                 workspaceId=args.workspace,

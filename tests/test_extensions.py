@@ -56,6 +56,16 @@ class ExtensionSeamTests(unittest.TestCase):
         with self.assertRaises(router.Blocked):
             verify()
         confirmation = grant["tokenHash"]
+
+        def slow_confirmation(_op, **_kw):
+            instance.now = grant["at"] + router.TTL
+            return confirmation
+
+        instance.call = slow_confirmation
+        with self.assertRaisesRegex(router.Blocked, "expired"):
+            verify()
+        instance.now = 101
+        instance.call = lambda _op, **_kw: confirmation
         completed["r2"] = {"agent": "worker", "deliveryStatus": "queued"}
         with self.assertRaises(router.Blocked):
             verify()

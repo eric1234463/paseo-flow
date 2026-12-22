@@ -194,7 +194,7 @@ def run(router, args, *, policy=None, extra_command_handler=None, doctor_extensi
     return result
 
 
-def sync(router, args, caller, aid, labels, snap, *, policy=None, syncable_fn=None):
+def sync(router, args, caller, aid, labels, snap, *, policy=None, syncable_fn=None, before_change=None):
     """Change only a verified idle Pi resident at a new delivery boundary."""
     from .router import Policy
 
@@ -230,6 +230,8 @@ def sync(router, args, caller, aid, labels, snap, *, policy=None, syncable_fn=No
         eligible.get(k) != target.get(k) for k in ("provider", "model", "thinkingOptionId")
     ):
         raise Blocked("model change blocked by eligibility or profile change")
+    if before_change is not None:
+        before_change()
     router.call(
         "sync_model",
         agentId=aid,

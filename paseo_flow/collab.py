@@ -132,7 +132,7 @@ def check_alternate_dispatch(router, alternate, agent, root, key, scope, frame, 
 
 
 def dispatch_receipt(router, agent, workspace, root, task, frame, roles, alternate, *,
-                     resident=False, details=False):
+                     resident=False, details=False, queued_after=None):
     """Find the current dispatch in the exact recorded task and review frame."""
     p = router.policy
     state = router.state
@@ -202,8 +202,21 @@ def dispatch_receipt(router, agent, workspace, root, task, frame, roles, alterna
         "paseo.parent-agent-id" in row["labels"] and row["labels"]["paseo.parent-agent-id"] != root
     ):
         raise Blocked("participant is unavailable or its parent changed")
-    # Store the proof of the dispatch binding without copying task or profile metadata.
-    proof = digest(role, session, scope, labels[p.profile_label], labels[p.request_label], latest)
+    # Bind the receipt to the verified dispatch identity. An isolated resident
+    # turn may retain its anchor across later, explicitly queued deliveries.
+    def receipt_proof(request):
+        return digest(role, session, scope, labels[p.profile_label], labels[p.request_label], request)
+
+    proof = receipt_proof(latest)
+    if resident and queued_after is not None:
+        for request in reversed(receipts):
+            if receipt_proof(request) == queued_after:
+                proof = queued_after
+                break
+            choice = receipts[request]
+            if (choice["agent"] != agent or choice.get("activeTurnBehavior") != "queue"
+                    or choice.get("deliveryStatus") != "queued"):
+                break
     return (proof, row, receipts[latest]) if details else proof
 
 
@@ -233,13 +246,20 @@ def verify_turn_grant(router, record, inventory, *, token, role):
         or record["agent"] in _cancelled_ids(frame)
         or record["labels"][router.policy.profile_label] in frame.get("retired", ())
         or marker is None or marker != grant.get("message")
-        or not 0 <= router.now - grant.get("at", float("-inf")) < TTL
         or role not in grant.get("roles", ())
         or not isinstance(token, str) or not PAIR_ID.fullmatch(token)
         or digest(token) != grant.get("tokenHash")
         or not confirms_turn(router, record["agent"], grant.get("tokenHash"))
     ):
         raise Blocked("role requires the current delivered turn grant")
+    check_turn_expiry(router, grant.get("at", float("-inf")))
+    return grant["at"]
+
+
+def check_turn_expiry(router, *issued_at):
+    now = router.current_time()
+    if any(not 0 <= now - start < TTL for start in issued_at):
+        raise Blocked("lookup or delivered turn grant expired")
 
 
 def verify_pair(router, pair, alternate):
