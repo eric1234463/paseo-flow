@@ -423,8 +423,16 @@ def read_prompt(path):
         raise Blocked("provide --prompt-file or pipe a prompt on stdin")
     with path.open(encoding="utf-8") if path else nullcontext(sys.stdin) as stream:
         value = stream.read(256_001)
-    if not value.strip() or len(value) > 256_000 or "\x00" in value:
+    return _validate_prompt(value)
+
+
+def _validate_prompt(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 256_000 or "\x00" in value:
         raise Blocked("expected a nonempty UTF-8 prompt of at most 256000 characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise Blocked("expected a nonempty UTF-8 prompt of at most 256000 characters") from None
     return value
 
 
@@ -1344,12 +1352,19 @@ class Router:
             raise Blocked("multiple eligible resident agents")
         return candidates[0] if candidates else None
 
-    def run(self, args, *, collab_prompt=None, alternate_state=None):
+    def run(self, args, *, collab_prompt=None, alternate_state=None, dispatch_prompt=None):
         from . import collab, ops
 
         p = self.policy
         resident_cfg = p.resident
         self._delegated = None
+        if dispatch_prompt is not None and (
+            not self._require_delegated or args.command != "dispatch"
+            or args.role not in p.turn_bound_roles or not args.await_notify
+        ):
+            raise Blocked("in-memory dispatch requires verified delegation")
+        if dispatch_prompt is not None:
+            _validate_prompt(dispatch_prompt)
         if args.command == "collab":
             return collab.run(self, args, prompt=collab_prompt, alternate=alternate_state)
         if args.command in p.diagnostic_commands:
@@ -1405,18 +1420,26 @@ class Router:
 
         turn_bound = expected_delegated is not None and args.role in p.turn_bound_roles
         grant_at = None
+        grant_binding = None
 
         def check_turn_grant():
-            nonlocal grant_at
+            nonlocal grant_at, grant_binding
             if not turn_bound:
                 return
-            from .collab import verify_turn_grant
+            from .collab import verify_bridge_turn_grant, verify_turn_grant
 
             if not args.await_notify and cancel_subscription is None:
                 raise Blocked("turn-bound delegation requires --await-notify")
-            grant_at = verify_turn_grant(
-                self, expected_delegated, token=getattr(args, "grant", None), role=args.role,
-            )
+            if dispatch_prompt is None:
+                grant_at, marker = verify_turn_grant(
+                    self, expected_delegated, token=getattr(args, "grant", None), role=args.role,
+                )
+            else:
+                grant_at, marker = verify_bridge_turn_grant(self, expected_delegated, role=args.role)
+            binding = digest(marker, args.role)
+            if grant_binding is not None and grant_binding != binding:
+                raise Blocked("delivered reader grant changed during dispatch")
+            grant_binding = binding
 
         def check_grant_time():
             if grant_at is not None:
@@ -1458,6 +1481,10 @@ class Router:
             self.session_state = {}
             tasks = self.state.get("tasks", {})
             task = tasks.get(task_key, {}) if isinstance(tasks, dict) else {}
+        if cancel_subscription is None and "readerGrant" in task and task["readerGrant"] != grant_binding:
+            raise Blocked("reader task belongs to a different delivered grant")
+        if dispatch_prompt is not None and task and "readerGrant" not in task:
+            raise Blocked("a fresh task key is required for the delegated reader bridge")
         if args.command == "select-profile":
             profile, names, _ = self.profile(args, explicit, set())
             return summary(profile, names, launch_settings(profile, None))
@@ -1468,7 +1495,7 @@ class Router:
             raise Blocked("--delta requires a positive round")
         if args.confirmed_not_sent and args.dry_run:
             raise Blocked("--confirmed-not-sent requires an actual dispatch")
-        prompt = read_prompt(args.prompt_file)
+        prompt = dispatch_prompt if dispatch_prompt is not None else read_prompt(args.prompt_file)
         full_prompt = read_prompt(args.full_prompt_file) if args.full_prompt_file else None
         prompt_path = None if is_resident else self._role_prompt_path(args.role)
         override = None if is_resident else self._role_prompt(args.role)
@@ -1504,6 +1531,8 @@ class Router:
         )
         if not args.dry_run and cancel_subscription is None:
             task = tasks.setdefault(task_key, task)
+            if dispatch_prompt is not None:
+                task["readerGrant"] = grant_binding
         if caller and expected_delegated is None and (
             caller in self._managed_ids()
             or any(
@@ -2471,11 +2500,20 @@ def _merge_owned(latest, state, baseline, session_key, task_key):
     return changed, (has_s, base_s, has_t, base_t, base_w, base_r)
 
 
-def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
+def entry(args, cache, private_directory, *, policy=None, load_json_fn=None, delegated_prompt=None):
     try:
         from . import collab, lookup
 
         p = policy or DEFAULT_POLICY
+        if delegated_prompt is not None:
+            _validate_prompt(delegated_prompt)
+        if delegated_prompt is not None and (
+            args.command != "dispatch" or args.role not in p.turn_bound_roles
+            or not args.await_notify or not UUID_RE.fullmatch(os.getenv("PASEO_AGENT_ID", ""))
+            or args.session is not None or getattr(args, "grant", None) is not None
+            or args.prompt_file is not None or args.full_prompt_file is not None
+        ):
+            raise Blocked("delegated reader dispatch requires an inherited first-level identity and turn grant")
         reader = load_json_fn or load_json
         if p.transport_loader is not None:
             call = p.transport_loader()
@@ -2508,7 +2546,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
             if not args.session or not args.session.strip():
                 raise Blocked("supply a stable --session or run in a Paseo agent")
         directory = cache / "routing"
-        private_directory(directory, create=True)
+        private_directory(directory, create=delegated_prompt is None)
         resident_cfg = p.resident
         is_resident = (
             resident_cfg is not None
@@ -2531,6 +2569,8 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
             nested_caller = None if is_resident or not dispatch else _shared_nested_caller(
                 path, args, policy=p, load_json_fn=reader,
             )
+            if delegated_prompt is not None and nested_caller is None:
+                raise Blocked("delegated reader dispatch requires a verified first-level caller and scoped task")
             if is_resident:
                 # Serialize aliases before inventory discovery, including across host spellings.
                 lock_file = resident_cfg.lock_name(
@@ -2646,7 +2686,8 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                 require_delegated=nested_caller is not None,
                 policy=p,
                 doctor_alternates=(states[other],) if doctor and other is not None else (),
-            ).run(args, collab_prompt=prompt, alternate_state=alternate_state)
+            ).run(args, collab_prompt=prompt, alternate_state=alternate_state,
+                  dispatch_prompt=delegated_prompt)
         return {"ok": True, **result}, 0
     except Blocked as error:
         return {"ok": False, "reason": str(error)}, 1

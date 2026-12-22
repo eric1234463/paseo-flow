@@ -15,6 +15,34 @@ from paseo_flow import cli, collab, discovery, ops, paseo_transport, router
 
 
 class ExtensionSeamTests(unittest.TestCase):
+    def test_in_memory_dispatch_rejects_invalid_prompts_before_opening_routing_state(self):
+        args = cli.parser().parse_args(["dispatch", "reader", "--workspace", "ws", "--task", "test"])
+        for value in ("", "  \n", "with\x00NUL", "\ud800", "x" * 256_001, 42):
+            with self.subTest(size=len(value) if isinstance(value, str) else None), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp) / "cache"
+                result, code = router.entry(args, directory, cli.private_directory, delegated_prompt=value)
+                self.assertEqual(code, 1)
+                self.assertEqual(result, {
+                    "ok": False, "reason": "expected a nonempty UTF-8 prompt of at most 256000 characters",
+                })
+                self.assertFalse(directory.exists())
+
+    def test_in_memory_dispatch_rejects_prompt_file_overrides_at_entry(self):
+        policy = replace(router.DEFAULT_POLICY, turn_bound_roles=frozenset({"reader"}))
+        for flag in ("--prompt-file", "--full-prompt-file"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
+                args = cli.parser().parse_args([
+                    "dispatch", "reader", "--workspace", "ws", "--task", "test", "--await-notify",
+                    flag, str(Path(tmp) / "unused.md"),
+                ])
+                directory = Path(tmp) / "cache"
+                with patch.dict(os.environ, {"PASEO_AGENT_ID": "00000000-0000-4000-8000-000000000001"}, clear=True):
+                    result, code = router.entry(args, directory, cli.private_directory,
+                                                policy=policy, delegated_prompt="Synthetic fixture")
+                self.assertEqual(code, 1)
+                self.assertFalse(result["ok"])
+                self.assertFalse(directory.exists())
+
     def test_read_lookup_commands_and_grant_flag_require_opt_in(self):
         lookup_args = ("collab", "lookup-status", "--workspace", "ws")
         dispatch_args = ("dispatch", "reader", "--workspace", "ws", "--task", "task", "--grant", "token")
@@ -46,12 +74,18 @@ class ExtensionSeamTests(unittest.TestCase):
             collab.verify_turn_grant(instance, record, token=supplied, role=role)
 
         verify()
+        binding = router.digest(grant["messageId"], marker["epoch"], marker["seq"], marker["turnId"])
+        self.assertEqual(collab.verify_bridge_turn_grant(instance, record, role="reader"), (100, binding))
+        with self.assertRaises(router.Blocked):
+            collab.verify_bridge_turn_grant(instance, record, role="reviewer")
         for opts in ({"supplied": None}, {"supplied": "a" * 32}, {"role": "reviewer"}):
             with self.assertRaises(router.Blocked):
                 verify(**opts)
         confirmation = None
         with self.assertRaises(router.Blocked):
             verify()
+        with self.assertRaisesRegex(router.Blocked, "exact delivered turn"):
+            collab.verify_bridge_turn_grant(instance, record, role="reader")
         confirmation = marker
 
         def slow_confirmation(_op, **_kw):
@@ -66,6 +100,8 @@ class ExtensionSeamTests(unittest.TestCase):
         completed["r2"] = {"agent": "worker", "deliveryStatus": "queued"}
         with self.assertRaises(router.Blocked):
             verify()
+        with self.assertRaises(router.Blocked):
+            collab.verify_bridge_turn_grant(instance, record, role="reader")
 
     def test_custom_policy_and_note_prefix_leave_defaults_unchanged(self):
         before_scope = router.SCOPE

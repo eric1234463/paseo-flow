@@ -163,6 +163,18 @@ exports.createHostClient = () => ({
         self.after_fetch_agent = {**self.page, "entries": [self.entry, later]}
         self.assertEqual(self.marker_for(), self.marker)
 
+    def test_projected_lookup_request_arguments_are_not_a_new_user_input(self):
+        for name in ("dash_pair.lookup_request", "mcp__dash_pair__lookup_request"):
+            with self.subTest(name=name):
+                self.after_fetch_agent = {**self.page, "entries": [self.entry, {
+                    **self.entry, "seqStart": 5, "seqEnd": 6,
+                    "item": {
+                        "type": "tool_call", "callId": "provider-mcp-5", "name": name, "status": "running",
+                        "detail": {"type": "unknown", "input": {"message": "Synthetic ticket", "lookup": "fixture"}},
+                    },
+                }]}
+                self.assertEqual(self.marker_for(), self.marker)
+
     def test_final_history_must_confirm_the_exact_input_in_the_same_epoch(self):
         item = {**self.entry["item"], "agentMessage": {
             **self.entry["item"]["agentMessage"], "text": "Changed brief\n" + self.text,

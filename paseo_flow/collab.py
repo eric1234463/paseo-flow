@@ -250,8 +250,7 @@ def delivered_turn(router, agent, workspace, parent, source, admission, *, requi
     return marker
 
 
-def verify_turn_grant(router, record, *, token, role):
-    """A receipt only admits a grant candidate; verify its actual delivery."""
+def _turn_grant_candidate(router, record, role):
     frame = router.state["tasks"][record["taskKey"]]["frames"][record["labels"][router.policy.scope_label]]
     latest = next(reversed(frame["completed"].values()))
     grant = admitted_turn(router, latest)
@@ -260,12 +259,27 @@ def verify_turn_grant(router, record, *, token, role):
         or record["agent"] in _cancelled_ids(frame)
         or record["labels"][router.policy.profile_label] in frame.get("retired", ())
         or role not in grant.get("roles", ())
-        or not isinstance(token, str) or not PAIR_ID.fullmatch(token)
-        or digest(token) != grant.get("tokenHash")
     ):
         raise Blocked("role requires the current delivered turn grant")
-    delivered_turn(router, record["agent"], record["workspace"], record["root"], record["root"], grant)
-    return grant["at"]
+    return grant
+
+
+def _prove_grant_turn(router, record, grant):
+    marker = delivered_turn(router, record["agent"], record["workspace"], record["root"], record["root"], grant)
+    return grant["at"], digest(grant["messageId"], marker["epoch"], marker["seq"], marker["turnId"])
+
+
+def verify_turn_grant(router, record, *, token, role):
+    """Normal CLI dispatch also requires possession of the supplied grant."""
+    grant = _turn_grant_candidate(router, record, role)
+    if not isinstance(token, str) or not PAIR_ID.fullmatch(token) or digest(token) != grant["tokenHash"]:
+        raise Blocked("role requires the current delivered turn grant")
+    return _prove_grant_turn(router, record, grant)
+
+
+def verify_bridge_turn_grant(router, record, *, role):
+    """Verify the exact current admission through the trusted active history proof."""
+    return _prove_grant_turn(router, record, _turn_grant_candidate(router, record, role))
 
 
 def check_turn_expiry(router, *issued_at):
