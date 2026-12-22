@@ -733,7 +733,8 @@ def launch_settings(profile, override, *, static=None):
 
 
 class Router:
-    def __init__(self, call, state, persist, now=None, *, require_delegated=False, policy=None):
+    def __init__(self, call, state, persist, now=None, *, require_delegated=False, policy=None,
+                 doctor_alternates=()):
         self.call = call
         self.state = state
         self.persist = persist
@@ -741,6 +742,7 @@ class Router:
         self._delegated = None
         self._require_delegated = require_delegated
         self.policy = policy or DEFAULT_POLICY
+        self.doctor_alternates = doctor_alternates
 
     def _stamp(self):
         fn = self.policy.config_stamp_fn
@@ -953,13 +955,20 @@ class Router:
         )
 
     def _managed_ids(self):
-        workers = self.state.get("workers", ())
+        managed = self._managed_ids_in(self.state)
+        for state in self.doctor_alternates:
+            managed.update(self._managed_ids_in(state))
+        return managed
+
+    @staticmethod
+    def _managed_ids_in(state):
+        workers = state.get("workers", ())
         if not isinstance(workers, (list, tuple, set)):
             raise Blocked("invalid routing state")
-        records = self.state.get("dispatchRecords", {})
+        records = state.get("dispatchRecords", {})
         if not isinstance(records, dict):
             raise Blocked("invalid routing state")
-        tasks = self.state.get("tasks", {})
+        tasks = state.get("tasks", {})
         if not isinstance(tasks, dict):
             raise Blocked("invalid routing state")
         managed = set(workers) | set(records)
@@ -2392,6 +2401,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
             and args.role in resident_cfg.roles
         )
         diagnostic = args.command in p.diagnostic_commands
+        doctor = diagnostic and args.command == "doctor"
         journals = _home_journals()
         current, other, binding = journals
         known = {stem for stem in (current, other) if stem is not None}
@@ -2424,8 +2434,8 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                     (directory / f"task-{stem}-{digest(args.workspace, args.task)}.lock").open("a")
                 )
                 fcntl.flock(task_lock, fcntl.LOCK_EX)
-            selected = known if collaboration or dispatch else {stem}
-            # Both aliases are sampled under the same lock order as collaboration.
+            selected = known if collaboration or dispatch or doctor else {stem}
+            # Writers sample both aliases under the same lock order.
             # Delegated dispatches retain shared locks and per-caller/task isolation.
             if not diagnostic:
                 for journal in sorted(selected):
@@ -2493,6 +2503,8 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
 
             def persist():
                 nonlocal baseline
+                if doctor:
+                    raise Blocked("doctor is read-only")
                 with (directory / f"commit-{stem}.lock").open("a") as commit_lock:
                     fcntl.flock(commit_lock, fcntl.LOCK_EX)
                     if nested_caller is None:
@@ -2514,6 +2526,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                 persist,
                 require_delegated=nested_caller is not None,
                 policy=p,
+                doctor_alternates=(states[other],) if doctor and other is not None else (),
             ).run(args, collab_prompt=prompt, alternate_state=alternate_state)
         return {"ok": True, **result}, 0
     except Blocked as error:

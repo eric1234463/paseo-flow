@@ -88,7 +88,7 @@ def syncable(role, name, *, policy=None):
 
 
 def run(router, args, *, policy=None, extra_command_handler=None, doctor_extension=None):
-    from .router import Policy
+    from .router import Policy, Router
 
     if policy is None:
         raw_policy = getattr(router, "policy", None)
@@ -165,7 +165,9 @@ def run(router, args, *, policy=None, extra_command_handler=None, doctor_extensi
                 drift=drift,
             )
         )
-    for task in router.state.get("tasks", {}).values():
+    alternates = router.doctor_alternates if isinstance(router, Router) else ()
+    tasks = (task for journal in (router.state, *alternates) for task in journal.get("tasks", {}).values())
+    for task in tasks:
         rec = task.get("pending")
         if not rec:
             continue

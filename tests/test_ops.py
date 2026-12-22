@@ -1,8 +1,11 @@
 """Coordinator-only doctor, attach, recovery, and Pi reader sync tests."""
 
+from dataclasses import replace
 import json
+import os
+from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from paseo_flow import cli, ops, router
 import test_router as fixtures
@@ -253,6 +256,97 @@ class Operations(unittest.TestCase):
         self.assertEqual(d["pending"][0]["action"], "subscribe-then-resume")
         self.assertTrue(d["children"][0]["drift"])
         r.persist.assert_not_called()
+
+    def doctor_entry(self, home=None):
+        def call(name, **kwargs):
+            if name in {"profile_settings", "subscriptions"}:
+                return []
+            return self.paseo(name, **kwargs)
+
+        args = cli.parser().parse_args(["doctor", "--session", self.caller, "--workspace", "ws"])
+        env = {"PASEO_HOME": home} if home is not None else {}
+        with patch.dict(os.environ, env, clear=True):
+            return router.entry(
+                args, self.root, cli.private_directory,
+                policy=replace(router.DEFAULT_POLICY, transport_loader=lambda: call),
+            )[0]
+
+    def test_doctor_reads_both_default_journals_without_merging_pending_receipts(self):
+        directory = self.root / "routing"
+        directory.mkdir(mode=0o700)
+        home = str(Path.home() / ".paseo")
+        implicit, explicit = (directory / f"{router.digest(None, value)}.json" for value in (None, home))
+
+        def pending(stage, agent, *, owner=self.caller, workspace="ws"):
+            return {"pending": {"stage": stage, "owner": owner, "workspace": workspace,
+                                "choice": {"agent": agent}}}
+
+        explicit_before = json.dumps({"tasks": {
+            "same-task": pending("subscribe", "legacy-child"),
+            "legacy-send": pending("send", "legacy-send-child"),
+            "foreign-owner": pending("send", "hidden-owner", owner="foreign"),
+            "foreign-workspace": pending("send", "hidden-workspace", workspace="foreign"),
+        }})
+        explicit.write_text(explicit_before)
+        legacy = [
+            {"agent": "legacy-child", "stage": "subscribe", "action": "manual-reconciliation"},
+            {"agent": "legacy-send-child", "stage": "send", "action": "manual-reconciliation"},
+        ]
+        local = {"agent": "current-child", "stage": "send", "action": "manual-reconciliation"}
+        for populated in (False, True):
+            current_before = json.dumps({"tasks": {"same-task": pending("send", "current-child")}})
+            if populated:
+                implicit.write_text(current_before)
+            for spelling in (None, f"{home}/."):
+                with self.subTest(populated=populated, home=spelling):
+                    result = self.doctor_entry(spelling)
+                    self.assertTrue(result["ok"], result)
+                    self.assertCountEqual(result["pending"], [local, *legacy] if populated else legacy)
+                    self.assertEqual(explicit.read_text(), explicit_before)
+                    if populated:
+                        self.assertEqual(implicit.read_text(), current_before)
+                    else:
+                        self.assertFalse(implicit.exists())
+
+    def test_doctor_ignores_custom_home_journals_and_rejects_invalid_default_binding(self):
+        directory = self.root / "routing"
+        directory.mkdir(mode=0o700)
+        default = str(Path.home() / ".paseo")
+        explicit = directory / f"{router.digest(None, default)}.json"
+        explicit_before = json.dumps({"journalHome": [None, "/mismatched/home"], "tasks": {}})
+        explicit.write_text(explicit_before)
+        custom = str((self.root / "custom").resolve())
+        custom_file = directory / f"{router.digest(None, custom)}.json"
+        custom_before = json.dumps({"journalHome": [None, custom], "tasks": {"custom": {"pending": {
+            "stage": "send", "owner": self.caller, "workspace": "ws", "choice": {"agent": "custom-child"},
+        }}}})
+        custom_file.write_text(custom_before)
+
+        denied = self.doctor_entry()
+        self.assertFalse(denied["ok"], denied)
+        self.assertIn("journal home does not match", denied["reason"])
+        result = self.doctor_entry(custom)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([entry["agent"] for entry in result["pending"]], ["custom-child"])
+        self.assertEqual(explicit.read_text(), explicit_before)
+        self.assertEqual(custom_file.read_text(), custom_before)
+        explicit.write_text("{}")
+        result = self.doctor_entry()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pending"], [])
+        self.assertEqual(explicit.read_text(), "{}")
+        self.assertEqual(custom_file.read_text(), custom_before)
+
+    def test_doctor_rejects_caller_managed_in_the_explicit_default_journal(self):
+        directory = self.root / "routing"
+        directory.mkdir(mode=0o700)
+        explicit = directory / f"{router.digest(None, str(Path.home() / '.paseo'))}.json"
+        before = json.dumps({"workers": [self.caller]})
+        explicit.write_text(before)
+        result = self.doctor_entry()
+        self.assertFalse(result["ok"], result)
+        self.assertIn("dispatch-managed leaf", result["reason"])
+        self.assertEqual(explicit.read_text(), before)
 
     def test_attach_rejects_non_uuid_and_leaf(self):
         args = cli.parser().parse_args(
