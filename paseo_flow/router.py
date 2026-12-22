@@ -1326,14 +1326,14 @@ class Router:
             raise Blocked("multiple eligible resident agents")
         return candidates[0] if candidates else None
 
-    def run(self, args):
+    def run(self, args, *, collab_prompt=None, alternate_state=None):
         from . import collab, ops
 
         p = self.policy
         resident_cfg = p.resident
         self._delegated = None
         if args.command == "collab":
-            return collab.run(self, args)
+            return collab.run(self, args, prompt=collab_prompt, alternate=alternate_state)
         if args.command in p.diagnostic_commands:
             if p.ops_runner is not None:
                 return p.ops_runner(self, args)
@@ -2137,20 +2137,21 @@ def summary(profile, names, settings):
     return out
 
 
+def _home_journal_stems():
+    host, home = os.getenv("PASEO_HOST"), os.getenv("PASEO_HOME")
+    current = digest(host, home)
+    default = str(Path.home() / ".paseo")
+    other = digest(host, default if home is None else None) if home in (None, default) else None
+    return current, other
+
+
 def routing_stem(directory, args, *, policy=None, load_json_fn=None):
     """Follow the creator's journal when Paseo exports its implicit default home."""
     p = policy or DEFAULT_POLICY
     reader = load_json_fn or load_json
-    host, home = os.getenv("PASEO_HOST"), os.getenv("PASEO_HOME")
-    current = digest(host, home)
-    default = str(Path.home() / ".paseo")
-    if args.command == "collab" and home in (None, default):
-        from . import collab
-
-        other = digest(host, default if home is None else None)
-        return collab.journal_stem(directory, args, reader, current, other)
+    current, other = _home_journal_stems()
     if (
-        home not in (None, default)
+        other is None
         or args.command not in {"dispatch", "recover"}
         or args.role not in p.subdelegation_roles
     ):
@@ -2158,7 +2159,6 @@ def routing_stem(directory, args, *, policy=None, load_json_fn=None):
     # Older installations may have pending work in both journals. Never merge
     # them or change a root's route. entry reloads the chosen file under lock.
     caller = os.getenv("PASEO_AGENT_ID") or args.session
-    other = digest(host, default if home is None else None)
     alternate = reader(directory / f"{other}.json", {})
     if caller not in alternate.get("dispatchRecords", {}):
         return current
@@ -2287,6 +2287,8 @@ def _merge_owned(latest, state, baseline, session_key, task_key):
 
 def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
     try:
+        from . import collab
+
         p = policy or DEFAULT_POLICY
         reader = load_json_fn or load_json
         if p.transport_loader is not None:
@@ -2307,14 +2309,18 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                 def call(name, **kw):
                     return paseo_transport.call(name, config=t_cfg, **kw)
 
-        if args.command != "collab":
+        collaboration = args.command == "collab"
+        prompt = None
+        if collaboration:
+            collab.caller_id(args)
+            if args.collab_action == "send":
+                prompt = collab.read_message(args)
+        else:
             args.session = args.session or os.getenv("PASEO_AGENT_ID")
             if not args.session or not args.session.strip():
                 raise Blocked("supply a stable --session or run in a Paseo agent")
         directory = cache / "routing"
         private_directory(directory, create=True)
-        stem = routing_stem(directory, args, policy=p, load_json_fn=reader)
-        path = directory / f"{stem}.json"
         resident_cfg = p.resident
         is_resident = (
             resident_cfg is not None
@@ -2322,12 +2328,28 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
             and args.role in resident_cfg.roles
         )
         diagnostic = args.command in p.diagnostic_commands
-        nested_caller = (
-            None
-            if (is_resident or diagnostic or args.command == "collab")
-            else _shared_nested_caller(path, args, policy=p, load_json_fn=reader)
-        )
         with ExitStack() as stack:
+            alternate_state = None
+            if collaboration:
+                current, other = _home_journal_stems()
+                stems = sorted((current, other)) if other is not None else [current]
+                # Take the same exclusive locks used by dispatch before reading either journal.
+                for journal in stems:
+                    lock = stack.enter_context((directory / f"{journal}.lock").open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                states = {journal: reader(directory / f"{journal}.json", {}) for journal in stems}
+                stem = collab.journal_stem(args, states, current)
+                state = states[stem]
+                if other is not None:
+                    alternate_state = states[other if stem == current else current]
+                path = directory / f"{stem}.json"
+                nested_caller = None
+            else:
+                stem = routing_stem(directory, args, policy=p, load_json_fn=reader)
+                path = directory / f"{stem}.json"
+                nested_caller = None if is_resident or diagnostic else _shared_nested_caller(
+                    path, args, policy=p, load_json_fn=reader,
+                )
             if is_resident:
                 # Serialize aliases before inventory discovery, including across host spellings.
                 lock_file = resident_cfg.lock_name(
@@ -2347,10 +2369,11 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                 )
                 fcntl.flock(task_lock, fcntl.LOCK_EX)
             # Diagnostic commands read an atomic snapshot without holding up deliveries.
-            if not diagnostic:
-                host_lock = stack.enter_context((directory / f"{stem}.lock").open("a"))
-                fcntl.flock(host_lock, fcntl.LOCK_SH if nested_caller else fcntl.LOCK_EX)
-            state = reader(path, {})
+            if not collaboration:
+                if not diagnostic:
+                    host_lock = stack.enter_context((directory / f"{stem}.lock").open("a"))
+                    fcntl.flock(host_lock, fcntl.LOCK_SH if nested_caller else fcntl.LOCK_EX)
+                state = reader(path, {})
             session_key = digest(args.session, nested_caller) if nested_caller else None
             task_key = digest(args.workspace, args.task) if nested_caller else None
             baseline = (
@@ -2394,7 +2417,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                 persist,
                 require_delegated=nested_caller is not None,
                 policy=p,
-            ).run(args)
+            ).run(args, collab_prompt=prompt, alternate_state=alternate_state)
         return {"ok": True, **result}, 0
     except Blocked as error:
         return {"ok": False, "reason": str(error)}, 1

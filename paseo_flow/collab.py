@@ -58,7 +58,7 @@ def active_pair_ids(pairs, workspace, participant):
     ]
 
 
-def journal_stem(directory, args, reader, current, alternate):
+def journal_stem(args, states, current):
     """Locate the existing binding across implicit and explicit default homes."""
     def owns(state):
         if args.collab_action == "pair":
@@ -68,11 +68,10 @@ def journal_stem(directory, args, reader, current, alternate):
             return bool(active_pair_ids(state.get("collabPairs", {}), args.workspace, caller_id(args)))
         return args.pair in state.get("collabPairs", {})
 
-    local = owns(reader(directory / f"{current}.json", {}))
-    remote = owns(reader(directory / f"{alternate}.json", {}))
-    if local and remote:
+    owners = [stem for stem, state in states.items() if owns(state)]
+    if len(owners) > 1:
         raise Blocked("ambiguous collaboration across default Paseo home journals")
-    return alternate if remote else current
+    return owners[0] if owners else current
 
 
 def exact_uuid(value):
@@ -89,7 +88,39 @@ def caller_id(args):
     return session
 
 
-def dispatch_receipt(router, agent, workspace, root, task, frame, roles):
+def check_alternate_dispatch(router, alternate, agent, root, key, scope, frame, roles):
+    if alternate is None:
+        return
+    records = alternate.get("dispatchRecords", {})
+    if agent in records or agent in alternate.get("workers", ()):
+        raise Blocked("participant dispatch conflicts across default Paseo home journals")
+    for other_key, data in alternate.get("tasks", {}).items():
+        pending = data.get("pending") or {}
+        if (
+            (other_key == key and pending and pending.get("owner") in (None, root))
+            or pending.get("agent") == agent
+            or pending.get("choice", {}).get("agent") == agent
+        ):
+            raise Blocked("participant has unresolved dispatch in the alternate Paseo home journal")
+        for other_scope, entry in data.get("frames", {}).items():
+            completed = entry.get("completed", {})
+            if agent in _cancelled_ids(entry) or any(choice["agent"] == agent for choice in completed.values()):
+                raise Blocked("participant receipts conflict across default Paseo home journals")
+            if other_key == key and other_scope == scope and (
+                completed or entry.get("retired") or entry.get("cancelled")
+            ):
+                raise Blocked("participant dispatch scope changed in the alternate Paseo home journal")
+    # A different session alias or role can give the same task/frame a different scope hash.
+    for record in records.values():
+        if record.get("root") != root or record.get("taskKey") != key or record.get("role") not in roles:
+            continue
+        role = record["role"]
+        expected = digest(record["session"], key, role, frame, router._role_prompt(role))
+        if record["labels"][router.policy.scope_label] == expected:
+            raise Blocked("participant dispatch scope changed in the alternate Paseo home journal")
+
+
+def dispatch_receipt(router, agent, workspace, root, task, frame, roles, alternate):
     """Find the current dispatch in the exact recorded task and review frame."""
     p = router.policy
     state = router.state
@@ -124,6 +155,7 @@ def dispatch_receipt(router, agent, workspace, root, task, frame, roles):
     override = router._role_prompt(role)
     if scope != digest(session, key, role, frame, override):
         raise Blocked("participant dispatch scope or frame does not match")
+    check_alternate_dispatch(router, alternate, agent, root, key, scope, frame, roles)
     receipts = None
     for task_key, data in state.get("tasks", {}).items():
         pending = data.get("pending") or {}
@@ -158,7 +190,7 @@ def dispatch_receipt(router, agent, workspace, root, task, frame, roles):
     return digest(role, session, scope, labels[p.profile_label], labels[p.request_label], latest)
 
 
-def verify_pair(router, pair):
+def verify_pair(router, pair, alternate):
     workspace, root = pair["workspace"], pair["root"]
     _, agents = router._verify_caller(root, workspace, "collaboration root")
     # Check identity uniqueness across the full inventory as well as within the workspace.
@@ -170,15 +202,15 @@ def verify_pair(router, pair):
         raise Blocked("participant identity is ambiguous or unavailable")
     return {
         "implementer": dispatch_receipt(
-            router, pair["implementer"], workspace, root, pair["task"], None, IMPLEMENTER_ROLES,
+            router, pair["implementer"], workspace, root, pair["task"], None, IMPLEMENTER_ROLES, alternate,
         ),
         "reviewer": dispatch_receipt(
-            router, pair["reviewer"], workspace, root, pair["reviewTask"], pair["frame"], REVIEWER_ROLES,
+            router, pair["reviewer"], workspace, root, pair["reviewTask"], pair["frame"], REVIEWER_ROLES, alternate,
         ),
     }
 
 
-def create_pair(router, args, root, pairs):
+def create_pair(router, args, root, pairs, alternate):
     if (
         not all(exact_uuid(agent) for agent in (args.implementer, args.reviewer))
         or len({root, args.implementer, args.reviewer}) != 3
@@ -190,7 +222,7 @@ def create_pair(router, args, root, pairs):
         "implementer": args.implementer, "reviewer": args.reviewer,
         "task": args.task, "reviewTask": args.review_task, "frame": args.frame,
     }
-    proof = verify_pair(router, binding)
+    proof = verify_pair(router, binding, alternate)
     for pair_id, prior in pairs.items():
         same = all(prior.get(key) == value for key, value in binding.items()) and proof == prior["proof"]
         if same and prior["state"] == "active":
@@ -285,17 +317,20 @@ def delivery_prompt(args, pair, actor, kind, recipient, body):
     return f"{headline}\n\n{intro}\n\n{guidance} {common}{reply}\n\nPeer message:\n{body}"
 
 
-def send(router, args, pair, actor):
+def read_message(args):
+    if not TOKEN.fullmatch(args.request_id) or (args.issue is not None and not TOKEN.fullmatch(args.issue)):
+        raise Blocked("issue and request IDs must be short tokens")
+    return read_prompt(None if args.prompt_file == "-" else Path(args.prompt_file))
+
+
+def send(router, args, pair, actor, body, alternate):
     if actor == "root":
         raise Blocked("only paired participants may send collaboration messages")
     if pair["state"] == "closed":
         raise Blocked("collaboration is closed")
-    if not TOKEN.fullmatch(args.request_id) or (args.issue is not None and not TOKEN.fullmatch(args.issue)):
-        raise Blocked("issue and request IDs must be short tokens")
-    if verify_pair(router, pair) != pair["proof"]:
+    if verify_pair(router, pair, alternate) != pair["proof"]:
         raise Blocked("participant dispatch changed after pairing")
     behavior = args.behavior
-    body = read_prompt(None if args.prompt_file == "-" else Path(args.prompt_file))
     fingerprint = digest(actor, args.kind, args.issue, behavior, body)
     events = pair["events"]
     existing = events.get(args.request_id)
@@ -344,23 +379,25 @@ def public_event(event):
     return {key: value for key, value in event.items() if key != "fingerprint"}
 
 
-def run(router, args):
+def run(router, args, *, prompt=None, alternate=None):
     session = caller_id(args)
     if not args.workspace or args.workspace != args.workspace.strip():
         raise Blocked("collab requires an exact workspace")
+    if args.collab_action == "send" and prompt is None:
+        prompt = read_message(args)
     pairs = router.state.get("collabPairs", {})
     if not isinstance(pairs, dict):
         raise Blocked("invalid collaboration state")
     if args.collab_action == "pair":
         router.state.setdefault("collabPairs", pairs)
-        return create_pair(router, args, session, pairs)
+        return create_pair(router, args, session, pairs, alternate)
     if args.collab_action == "status" and args.pair is None:
         found = active_pair_ids(pairs, args.workspace, session)
         if len(found) != 1:
             raise Blocked("no unique active collaboration available")
         pair_id = found[0]
         pair = pairs[pair_id]
-        if verify_pair(router, pair) != pair["proof"]:
+        if verify_pair(router, pair, alternate) != pair["proof"]:
             raise Blocked("participant dispatch changed after pairing")
         return {"pairId": pair_id}
     pair = pairs.get(args.pair) if PAIR_ID.fullmatch(args.pair) else None
@@ -370,12 +407,12 @@ def run(router, args):
     if actor is None:
         raise Blocked("collaboration unavailable")
     if args.collab_action == "send":
-        return {"pairId": args.pair, **send(router, args, pair, actor)}
+        return {"pairId": args.pair, **send(router, args, pair, actor, prompt, alternate)}
     if actor == "root":
         router._verify_caller(session, args.workspace, "collaboration root")
     elif args.collab_action == "close":
         raise Blocked("only the root can revoke a collaboration")
-    elif verify_pair(router, pair) != pair["proof"]:
+    elif verify_pair(router, pair, alternate) != pair["proof"]:
         raise Blocked("participant dispatch changed after pairing")
     if args.collab_action == "close":
         if pair["state"] != "closed":

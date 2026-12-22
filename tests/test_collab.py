@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import fcntl
 import io
 import json
 import os
@@ -284,6 +285,83 @@ class CollaborationTests(unittest.TestCase):
             self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
             self.send(pair, self.reviewer, "finding", "from-alias", extra=("--queue",))
         self.assertEqual(self.call("status", self.implementer)["pairId"], pair)
+
+    def test_default_home_delta_invalidates_original_pair(self):
+        pair = self.pair()["pairId"]
+        with patch.dict(os.environ, {"PASEO_HOME": str(Path.home() / ".paseo")}):
+            self.dispatch("diff-review-agent", "review", "--frame", "branch@one", "--delta", "1",
+                          "--full-prompt-file", str(self.brief))
+            before = len(self.paseo.steps("send_agent_prompt"))
+            self.send(pair, self.reviewer, "finding", "old-binding", ok=False)
+        self.call("status", self.reviewer, ok=False)
+        self.send(pair, self.reviewer, "finding", "old-binding", ok=False)
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), before)
+
+    def test_alternate_home_distinguishes_other_frame_from_pending_dispatch(self):
+        pair = self.pair()["pairId"]
+        with patch.dict(os.environ, {"PASEO_HOME": str(Path.home() / ".paseo")}):
+            self.dispatch("diff-review-agent", "review", "--frame", "branch@other")
+            self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
+            self.paseo.timeout = "send_agent_prompt"
+            self.dispatch("diff-review-agent", "review", "--frame", "branch@one", "--delta", "1",
+                          "--full-prompt-file", str(self.brief), ok=False)
+            self.paseo.timeout = None
+        result = self.send(pair, self.reviewer, "finding", "while-pending", ok=False)
+        self.assertIn("unresolved dispatch", result["reason"])
+
+    def test_collaboration_holds_both_home_locks_through_delivery(self):
+        pair = self.pair()["pairId"]
+
+        def check_locks(tool, **args):
+            if tool == "send_agent_prompt":
+                for home in (None, str(Path.home() / ".paseo")):
+                    stem = router.digest(None, home)
+                    with (self.directory / "routing" / f"{stem}.lock").open("a") as lock:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.paseo(tool, **args)
+
+        self.transport = check_locks
+        self.send(pair, self.reviewer, "finding", "under-locks")
+
+    def delayed_stdin(self, pair, action):
+        reading, release = Event(), Event()
+
+        class DelayedInput(io.StringIO):
+            def read(self, size=-1):
+                reading.set()
+                if not release.wait(5):
+                    raise AssertionError("test did not release stdin")
+                return super().read(size)
+
+        with patch("sys.stdin", DelayedInput("Review｜Fix validation\n")), ThreadPoolExecutor(2) as pool:
+            send = pool.submit(
+                self.entry, "collab", "send", "--workspace", "work", "--session", self.reviewer,
+                "--pair", pair, "--kind", "finding", "--issue", "issue", "--request-id", "delayed",
+                "--prompt-file", "-",
+            )
+            try:
+                self.assertTrue(reading.wait(3))
+                pool.submit(action).result(timeout=2)
+            finally:
+                release.set()
+            return send.result(timeout=3)
+
+    def test_close_completes_while_send_waits_for_stdin(self):
+        pair = self.pair()["pairId"]
+        result = self.delayed_stdin(pair, lambda: self.call("close", self.root, "--pair", pair))
+        self.assertFalse(result["ok"], result)
+        self.assertIn("closed", result["reason"])
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 2)
+
+    def test_parent_drift_during_stdin_blocks_send(self):
+        pair = self.pair()["pairId"]
+        result = self.delayed_stdin(
+            pair, lambda: self.paseo.agents[self.reviewer].update(parentAgentId=self.other),
+        )
+        self.assertFalse(result["ok"], result)
+        self.assertIn("parent mismatch", result["reason"])
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 2)
 
     def test_ambiguous_discovery_returns_no_pair_data(self):
         pair = self.pair()["pairId"]
