@@ -264,6 +264,27 @@ launchers get the same commands through `router.add_commands` and
 `router.entry`. Use the same private routing journal and policy as the two
 original dispatches.
 
+## Adapter-scoped read lookups
+
+The default CLI keeps its existing roles and collaboration commands. A policy
+adapter can make additional depth-two roles turn-bound through `turn_bound_roles`
+and `subdelegation_roles`. The coordinator must deliver the first-level brief
+with `--await-notify --behavior queue`. An immediate send with a fresh message
+marker and a matching confirmation in Paseo's latest user message makes the
+token in that brief usable. The worker uses `--grant` with its normal scoped
+`--await-notify` dispatch. A later message, a later dispatch receipt, or expiry
+invalidates the token.
+
+Adapters with an existing resident policy can opt into one-shot resident read
+lookups through `lookup_scope_fn`. The coordinator binds the exact scope,
+workspace, task and two first-level identities. The resident receives a
+separate queued invitation and must claim the question under the new turn's
+receipt before retrieving evidence. The response carries evidence within the
+existing task scope. The journal records delivery uncertainty before sending,
+and a fresh root authorization is required for another lookup. While a lookup
+is active, ordinary resident deliveries may queue but cannot steer into the
+isolated read turn.
+
 ## Using the core from a local launcher
 
 The CLI uses a built-in policy. A separate Python launcher can reuse its

@@ -121,6 +121,8 @@ class Policy:
     resident_doctor: object = None
     legacy_tier_scope: str | None = None
     split_guard_fn: object = None
+    turn_bound_roles: frozenset[str] = frozenset()
+    lookup_scope_fn: object = None
 
 
 DEFAULT_POLICY = Policy(
@@ -147,8 +149,8 @@ def paseo_config():
 def add_commands(commands, *, policy=None):
     from . import collab
 
-    collab.add_command(commands)
     p = policy or DEFAULT_POLICY
+    collab.add_command(commands, lookups=p.lookup_scope_fn is not None)
     for command in ("select-profile", "dispatch", "recover"):
         cli = commands.add_parser(command, allow_abbrev=False)
         cli.add_argument("role", choices=sorted(p.routes))
@@ -169,6 +171,8 @@ def add_commands(commands, *, policy=None):
             help="prior confirmed quota failure, continue after this profile",
         )
         if command != "select-profile":
+            if p.turn_bound_roles:
+                cli.add_argument("--grant", help="current turn grant for " + ", ".join(sorted(p.turn_bound_roles)))
             cli.add_argument(
                 "--behavior",
                 choices=ACTIVE_TURN_BEHAVIORS,
@@ -1393,6 +1397,18 @@ class Router:
         expected_delegated = self._delegated
         if self._require_delegated and expected_delegated is None:
             raise Blocked("nested shared dispatch requires a verified delegating caller")
+
+        def check_turn_grant(inventory):
+            if expected_delegated is None or args.role not in p.turn_bound_roles:
+                return
+            from .collab import verify_turn_grant
+
+            if not args.await_notify and cancel_subscription is None:
+                raise Blocked("turn-bound delegation requires --await-notify")
+            verify_turn_grant(self, expected_delegated, inventory, token=getattr(args, "grant", None),
+                              role=args.role)
+
+        check_turn_grant(verified_agents)
         session_input = (
             resident_cfg.session_id(args.session, caller)
             if is_resident and resident_cfg.session_id is not None
@@ -1425,6 +1441,13 @@ class Router:
         role_scope = resident_cfg.scope_role if is_resident else args.role
         scope = digest(session, task_key, role_scope, args.frame, override)
         pending = task.get("pending") if isinstance(task, dict) else None
+        if is_resident and p.lookup_scope_fn is not None:
+            from .lookup import requires_queue
+
+            if requires_queue(self.state, args.workspace, args.task, caller):
+                if requested_behavior == "steer":
+                    raise Blocked("use queue delivery while the resident has an isolated lookup")
+                requested_behavior = "queue"
         legacy = False
         tier = args.role in p.delegating_implementers or args.role == "small-implementer"
         if p.legacy_tier_scope and tier and not override:
@@ -1540,6 +1563,7 @@ class Router:
                 self._require_delegated and self._delegated is None
             ):
                 raise Blocked("caller delegation state changed before delivery")
+            check_turn_grant(inventory)
             if is_resident:
                 target = resident_cfg.find_candidate(
                     args, caller, inventory, frame, scope, excluded=cancelled
@@ -1716,6 +1740,8 @@ class Router:
                         self._require_delegated and self._delegated is None
                     ):
                         raise Blocked("caller delegation state changed before delivery")
+                    if expected_delegated is not None and args.role in p.turn_bound_roles:
+                        check_turn_grant(self.agents(args.workspace))
             task["pending"] = {
                 "stage": "send",
                 "owner": caller,
@@ -1727,6 +1753,16 @@ class Router:
                 **meta,
             }
             self.persist()
+            grant = None
+            if delegable and p.turn_bound_roles and args.await_notify and behavior == "queue":
+                grant = uuid4().hex
+                brief += (
+                    "\n\nThis delivery carries a turn-bound grant for "
+                    + ", ".join(sorted(p.turn_bound_roles))
+                    + ". Use the same scoped dispatch and --await-notify protocol with --grant "
+                    + grant + ". A queued or superseded delivery cannot use this grant."
+                    + f"\nPaseo Flow turn confirmation: {grant}"
+                )
             try:
                 sent = self.call(
                     "send_agent_prompt",
@@ -1745,6 +1781,17 @@ class Router:
                 ) from None
             if sent.get("deliveryStatus") in ("sent", "queued"):
                 choice["deliveryStatus"] = sent["deliveryStatus"]
+            if grant and choice.get("deliveryStatus") == "sent":
+                from .collab import confirms_turn, user_message_marker
+
+                try:
+                    marker = user_message_marker(self.agents(args.workspace), choice["agent"])
+                except (Blocked, OSError, RuntimeError, ValueError):
+                    marker = None
+                if (marker is not None and marker != verified_row.get("lastUserMessageAt")
+                        and confirms_turn(self, choice["agent"], digest(grant))):
+                    choice["turnGrant"] = {"tokenHash": digest(grant), "message": marker,
+                                           "at": self.now, "roles": sorted(p.turn_bound_roles)}
             if creating and static_at_launch:
                 record["launchRules"] = proof
             self.complete(
@@ -1756,7 +1803,7 @@ class Router:
                 args.delta,
                 record=None if legacy else record,
             )
-            return choice
+            return {k: v for k, v in choice.items() if k != "turnGrant"}
 
         if pending and pending.get("stage") == "create" and (
             recover
@@ -1878,7 +1925,7 @@ class Router:
                 raise Blocked("unknown pending dispatch stage")
         previous = receipts.get(request) or receipts.get(attempt)
         if previous:
-            return {**previous, "action": "already-sent"}
+            return {**{k: v for k, v in previous.items() if k != "turnGrant"}, "action": "already-sent"}
 
         warm_names = set(names)
         if explicit is None and not args.quota_failed and not is_resident:
@@ -2193,12 +2240,14 @@ def _has_task_receipts(state, key):
     return bool(task.get("pending") or any(task.get("frames", {}).values()))
 
 
-def _check_unclassified_journals(directory, reader, known, binding, args, *, pairs=(), task_key=None):
+def _check_unclassified_journals(directory, reader, known, binding, args, *, pairs=(), task_key=None,
+                                 related_agents=(), related_tasks=()):
     """Opaque legacy stems cannot establish ownership from their filename."""
     caller = os.getenv("PASEO_AGENT_ID") or args.session
-    agents = {caller}
-    tasks = set()
+    agents = {caller, *related_agents}
+    tasks = set(related_tasks)
     pair_id = None
+    lookup_id = None
     if args.command == "collab":
         pair_id = getattr(args, "pair", None)
         if args.collab_action == "pair":
@@ -2207,6 +2256,8 @@ def _check_unclassified_journals(directory, reader, known, binding, args, *, pai
         for pair in pairs:
             agents.update((pair["implementer"], pair["reviewer"], pair["root"]))
             tasks.update((pair["task"], pair["reviewTask"]))
+        if args.collab_action.startswith("lookup-"):
+            lookup_id = getattr(args, "lookup", None)
     keys = {digest(args.workspace, task) for task in tasks}
     if task_key is not None:
         keys.add(task_key)
@@ -2227,11 +2278,18 @@ def _check_unclassified_journals(directory, reader, known, binding, args, *, pai
             # A stamped journal outside the selected family belongs to a different home or host.
             continue
         legacy_pairs = state.get("collabPairs", {})
+        legacy_lookups = state.get("residentLookups", {})
         if (
             agents.intersection(state.get("dispatchRecords", {}))
             or agents.intersection(state.get("workers", ()))
             or any(_has_task_receipts(state, key) for key in keys)
             or pair_id in legacy_pairs
+            or lookup_id in legacy_lookups
+            or any(
+                row["workspace"] == args.workspace
+                and agents.intersection((row["implementer"], row["resident"]))
+                for row in legacy_lookups.values()
+            )
             or any(
                 pair["workspace"] == args.workspace
                 and agents.intersection((pair["implementer"], pair["reviewer"]))
@@ -2360,7 +2418,7 @@ def _merge_owned(latest, state, baseline, session_key, task_key):
 
 def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
     try:
-        from . import collab
+        from . import collab, lookup
 
         p = policy or DEFAULT_POLICY
         reader = load_json_fn or load_json
@@ -2388,6 +2446,8 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
             collab.caller_id(args)
             if args.collab_action == "send":
                 prompt = collab.read_message(args)
+            elif args.collab_action in lookup.MESSAGE_ACTIONS:
+                prompt = lookup.read_message(args)
         else:
             args.session = args.session or os.getenv("PASEO_AGENT_ID")
             if not args.session or not args.session.strip():
@@ -2474,8 +2534,12 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                     ids = collab.active_pair_ids(pairs, args.workspace, collab.caller_id(args))
                 else:
                     ids = [pair_id] if pair_id in pairs else []
+                agents, tasks = (), ()
+                if args.collab_action.startswith("lookup-"):
+                    agents, tasks = lookup.related_dispatches(args, state, p.lookup_scope_fn)
                 _check_unclassified_journals(
                     directory, reader, known, binding, args, pairs=(pairs[i] for i in ids),
+                    related_agents=agents, related_tasks=tasks,
                 )
             elif args.command in {"dispatch", "recover"}:
                 _check_unclassified_journals(directory, reader, known, binding, args, task_key=routed_key)

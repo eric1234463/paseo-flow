@@ -28,6 +28,23 @@ class Transport(unittest.TestCase):
             swap.start()
             self.addCleanup(swap.stop)
 
+    def test_turn_confirmation_reads_latest_user_message_without_returning_text(self):
+        token = "a" * 32
+        marker = f"Paseo Flow turn confirmation: {token}"
+        item = {"type": "user_message", "text": f"Synthetic private brief\n{marker}"}
+        fixture = {"agentId": CALLER_A, "items": [item]}
+        with patch.object(t, "_cli", return_value=fixture) as cli:
+            self.assertEqual(t.call("latest_turn_confirmation", agentId=CALLER_A), router.digest(token))
+            cli.assert_called_once_with("logs", CALLER_A, "--filter", "user_message", "--tail", "1")
+        for invalid in (
+            {"agentId": CALLER_B, "items": [item]},
+            {"agentId": CALLER_A, "items": [item, item]},
+            {"agentId": CALLER_A, "items": [{"type": "assistant_message", "text": marker}]},
+            {"agentId": CALLER_A, "items": [{"type": "user_message", "text": f"{marker}\n{marker}"}]},
+        ):
+            with patch.object(t, "_cli", return_value=invalid):
+                self.assertIsNone(t.call("latest_turn_confirmation", agentId=CALLER_A))
+
     def test_dispatch_options(self):
         with patch.dict(os.environ, {}, clear=True), \
              patch.object(t, "_cli", side_effect=[[dict(workspaceId="ws", cwd="/repo")], {}]), \

@@ -13,6 +13,7 @@ from .router import (
     HEX64_RE,
     IMPLEMENTER_ROLES,
     REVIEWER_ROLES,
+    TTL,
     UUID_RE,
     _cancelled_ids,
     digest,
@@ -26,7 +27,7 @@ PAIR_ID = re.compile(r"[0-9a-f]{32}")
 MAX_ROUNDS = 2
 
 
-def add_command(commands):
+def add_command(commands, *, lookups=False):
     cli = commands.add_parser("collab", allow_abbrev=False)
     actions = cli.add_subparsers(dest="collab_action", required=True)
     cli.set_defaults(collab_cli=cli.prog.removesuffix(" collab"))
@@ -48,6 +49,10 @@ def add_command(commands):
             delivery.add_argument("--behavior", choices=ACTIVE_TURN_BEHAVIORS,
                                   default=DEFAULT_ACTIVE_TURN_BEHAVIOR)
             delivery.add_argument("--queue", dest="behavior", action="store_const", const="queue")
+    if lookups:
+        from . import lookup
+
+        lookup.add_actions(actions)
 
 
 def active_pair_ids(pairs, workspace, participant):
@@ -61,6 +66,10 @@ def active_pair_ids(pairs, workspace, participant):
 def journal_stem(args, states, current):
     """Locate the existing binding across implicit and explicit default homes."""
     def owns(state):
+        if args.collab_action.startswith("lookup-"):
+            from . import lookup
+
+            return lookup.owns_journal(args, state)
         if args.collab_action == "pair":
             records = state.get("dispatchRecords", {})
             return args.implementer in records or args.reviewer in records
@@ -88,7 +97,7 @@ def caller_id(args):
     return session
 
 
-def check_alternate_dispatch(router, alternate, agent, root, key, scope, frame, roles):
+def check_alternate_dispatch(router, alternate, agent, root, key, scope, frame, roles, *, resident=False):
     if alternate is None:
         return
     records = alternate.get("dispatchRecords", {})
@@ -115,12 +124,15 @@ def check_alternate_dispatch(router, alternate, agent, root, key, scope, frame, 
         if record.get("root") != root or record.get("taskKey") != key or record.get("role") not in roles:
             continue
         role = record["role"]
-        expected = digest(record["session"], key, role, frame, router._role_prompt(role))
+        scope_role = router.policy.resident.scope_role if resident else role
+        override = None if resident else router._role_prompt(role)
+        expected = digest(record["session"], key, scope_role, frame, override)
         if record["labels"][router.policy.scope_label] == expected:
             raise Blocked("participant dispatch scope changed in the alternate Paseo home journal")
 
 
-def dispatch_receipt(router, agent, workspace, root, task, frame, roles, alternate):
+def dispatch_receipt(router, agent, workspace, root, task, frame, roles, alternate, *,
+                     resident=False, details=False):
     """Find the current dispatch in the exact recorded task and review frame."""
     p = router.policy
     state = router.state
@@ -152,10 +164,14 @@ def dispatch_receipt(router, agent, workspace, root, task, frame, roles, alterna
     ):
         raise Blocked("participant dispatch labels or owner are invalid")
     scope = labels[p.scope_label]
-    override = router._role_prompt(role)
-    if scope != digest(session, key, role, frame, override):
+    scope_role = p.resident.scope_role if resident else role
+    override = None if resident else router._role_prompt(role)
+    if scope != digest(session, key, scope_role, frame, override):
         raise Blocked("participant dispatch scope or frame does not match")
-    check_alternate_dispatch(router, alternate, agent, root, key, scope, frame, roles)
+    if resident and (labels[p.profile_label] != p.resident.profile_name or session != digest(root, root)):
+        raise Blocked("resident scope owner or profile does not match")
+    check_alternate_dispatch(router, alternate, agent, root, key, scope, frame, roles,
+                             resident=resident)
     receipts = None
     for task_key, data in state.get("tasks", {}).items():
         pending = data.get("pending") or {}
@@ -187,7 +203,43 @@ def dispatch_receipt(router, agent, workspace, root, task, frame, roles, alterna
     ):
         raise Blocked("participant is unavailable or its parent changed")
     # Store the proof of the dispatch binding without copying task or profile metadata.
-    return digest(role, session, scope, labels[p.profile_label], labels[p.request_label], latest)
+    proof = digest(role, session, scope, labels[p.profile_label], labels[p.request_label], latest)
+    return (proof, row, receipts[latest]) if details else proof
+
+
+def user_message_marker(inventory, agent):
+    rows = [row for row in inventory if row.get("agentId") == agent]
+    marker = rows[0].get("lastUserMessageAt") if len(rows) == 1 else None
+    return marker if isinstance(marker, str) and marker not in {"", "unknown"} else None
+
+
+def confirms_turn(router, agent, token_hash):
+    if not isinstance(token_hash, str) or not HEX64_RE.fullmatch(token_hash):
+        return False
+    try:
+        return router.call("latest_turn_confirmation", agentId=agent) == token_hash
+    except (Blocked, OSError, RuntimeError, ValueError):
+        return False
+
+
+def verify_turn_grant(router, record, inventory, *, token, role):
+    """Only the latest actually sent turn can exercise an opt-in role grant."""
+    frame = router.state["tasks"][record["taskKey"]]["frames"][record["labels"][router.policy.scope_label]]
+    latest = next(reversed(frame["completed"].values()))
+    grant = latest.get("turnGrant") or {}
+    marker = user_message_marker(inventory, record["agent"])
+    if (
+        latest.get("agent") != record["agent"] or latest.get("deliveryStatus") != "sent"
+        or record["agent"] in _cancelled_ids(frame)
+        or record["labels"][router.policy.profile_label] in frame.get("retired", ())
+        or marker is None or marker != grant.get("message")
+        or not 0 <= router.now - grant.get("at", float("-inf")) < TTL
+        or role not in grant.get("roles", ())
+        or not isinstance(token, str) or not PAIR_ID.fullmatch(token)
+        or digest(token) != grant.get("tokenHash")
+        or not confirms_turn(router, record["agent"], grant.get("tokenHash"))
+    ):
+        raise Blocked("role requires the current delivered turn grant")
 
 
 def verify_pair(router, pair, alternate):
@@ -383,6 +435,10 @@ def run(router, args, *, prompt=None, alternate=None):
     session = caller_id(args)
     if not args.workspace or args.workspace != args.workspace.strip():
         raise Blocked("collab requires an exact workspace")
+    if args.collab_action.startswith("lookup-"):
+        from . import lookup
+
+        return lookup.run(router, args, session, prompt, alternate)
     if args.collab_action == "send" and prompt is None:
         prompt = read_message(args)
     pairs = router.state.get("collabPairs", {})

@@ -1,6 +1,7 @@
 """Extension-seam tests proving custom policies do not contaminate public defaults."""
 
 import datetime
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -10,10 +11,55 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from paseo_flow import cli, discovery, ops, paseo_transport, router
+from paseo_flow import cli, collab, discovery, ops, paseo_transport, router
 
 
 class ExtensionSeamTests(unittest.TestCase):
+    def test_read_lookup_commands_and_grant_flag_require_opt_in(self):
+        lookup_args = ("collab", "lookup-status", "--workspace", "ws")
+        dispatch_args = ("dispatch", "reader", "--workspace", "ws", "--task", "task", "--grant", "token")
+        for args in (lookup_args, dispatch_args):
+            with self.assertRaises(ValueError):
+                cli.parser().parse_args(args)
+
+        parser = cli.Parser(allow_abbrev=False)
+        policy = replace(router.DEFAULT_POLICY, lookup_scope_fn=lambda value: value,
+                         turn_bound_roles=frozenset({"reader"}))
+        router.add_commands(parser.add_subparsers(dest="command", required=True), policy=policy)
+        self.assertEqual(parser.parse_args(lookup_args).collab_action, "lookup-status")
+        self.assertEqual(parser.parse_args(dispatch_args).grant, "token")
+
+    def test_bound_role_grant_requires_latest_live_receipt(self):
+        token = "b" * 32
+        record = {"agent": "worker", "taskKey": "key", "labels": {
+            router.SCOPE: "scope", router.PROFILE: "profile",
+        }}
+        grant = {"message": "m1", "tokenHash": router.digest(token), "roles": ["reader"], "at": 100}
+        completed = {"r1": {"agent": "worker", "deliveryStatus": "sent", "turnGrant": grant}}
+        state = {"tasks": {"key": {"frames": {"scope": {"completed": completed}}}}}
+        confirmation = grant["tokenHash"]
+        instance = router.Router(lambda _op, **_kw: confirmation, state, None, now=101)
+        inventory = [{"agentId": "worker", "lastUserMessageAt": "m1"}]
+
+        def verify(supplied=token, role="reader"):
+            collab.verify_turn_grant(instance, record, inventory, token=supplied, role=role)
+
+        verify()
+        for opts in ({"supplied": None}, {"supplied": "a" * 32}, {"role": "reviewer"}):
+            with self.assertRaises(router.Blocked):
+                verify(**opts)
+        inventory[0]["lastUserMessageAt"] = "m2"
+        with self.assertRaises(router.Blocked):
+            verify()
+        inventory[0]["lastUserMessageAt"] = "m1"
+        confirmation = router.digest("different turn")
+        with self.assertRaises(router.Blocked):
+            verify()
+        confirmation = grant["tokenHash"]
+        completed["r2"] = {"agent": "worker", "deliveryStatus": "queued"}
+        with self.assertRaises(router.Blocked):
+            verify()
+
     def test_custom_policy_and_note_prefix_leave_defaults_unchanged(self):
         before_scope = router.SCOPE
         before_routes = dict(router.DEFAULT_ROUTES)

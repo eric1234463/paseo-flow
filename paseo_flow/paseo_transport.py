@@ -13,11 +13,12 @@ import subprocess
 import tempfile
 
 from .discovery import NOTE_PREFIX, sources_for
-from .router import DEFAULT_ACTIVE_TURN_BEHAVIOR, REQUEST, UUID_RE, config_dir
+from .router import DEFAULT_ACTIVE_TURN_BEHAVIOR, REQUEST, UUID_RE, config_dir, digest
 
 HERE = Path(__file__).resolve().parent
 # Keep existing positional cli_fn wrappers compatible without mutating os.environ.
 _SEND_CALLER: ContextVar[str | None] = ContextVar("paseo_send_caller", default=None)
+TURN_CONFIRMATION = re.compile(r"^Paseo Flow turn confirmation: ([0-9a-f]{32})$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -308,6 +309,21 @@ def _call(name, *, config=None, **args):
                 archived=bool(row.get("Archived") or row.get("ArchivedAt")),
             ),
         )
+    if name == "latest_turn_confirmation":
+        agent = args["agentId"]
+        if not isinstance(agent, str) or not UUID_RE.fullmatch(agent):
+            raise RuntimeError("turn confirmation requires an exact agent UUID")
+        result = run_cli("logs", agent, "--filter", "user_message", "--tail", "1")
+        if not isinstance(result, dict) or result.get("agentId") != agent:
+            return None
+        items = result.get("items")
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            return None
+        item = items[0]
+        if item.get("type") != "user_message" or not isinstance(item.get("text"), str):
+            return None
+        matches = TURN_CONFIRMATION.findall(item["text"])
+        return digest(matches[0]) if len(matches) == 1 else None
     if name == "create_agent":
         if "initialPrompt" in args:
             raise ValueError("create must not deliver a task")
