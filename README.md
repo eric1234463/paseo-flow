@@ -194,6 +194,75 @@ Preview the next request before proceeding.
 - The transport uses the installed app's internal client and reads the local subscription database in read-only mode. App layout and database changes can break this integration. Remote daemons and other platforms have not been validated.
 - Use one router per task. Independent installations with separate journals cannot deduplicate each other's deliveries.
 
+## Reviewer and implementer collaboration
+
+Main can opt two existing direct reports into a private collaboration. Use the
+exact task keys and review frame from their completed dispatches. The keys can
+differ because Main explicitly binds the two records to the same work. Both
+agents must belong to Main and be live in the same workspace.
+
+```sh
+paseo-flow collab pair --workspace "$WORKSPACE" --session "$MAIN_UUID" \
+  --task "$IMPLEMENTATION_KEY" --review-task "$REVIEW_KEY" --frame "$REVIEW_FRAME" \
+  --implementer "$IMPLEMENTER_UUID" --reviewer "$REVIEWER_UUID"
+```
+
+Main should pair the agents as soon as both dispatches are acknowledged. After
+completing the initial independent review, the reviewer checks once for a pair.
+This command returns only the caller's unique verified active `pairId`. It
+defaults to the agent's own `PASEO_AGENT_ID` when `--session` is omitted. If
+there is no verified pair, use the original review handoff without polling.
+
+```sh
+paseo-flow collab status --workspace "$WORKSPACE"
+```
+
+Use the pair ID for direct messages. The first line of the prompt is the action
+headline. A reviewer can send from stdin with `--prompt-file -`.
+
+```sh
+paseo-flow collab send --workspace "$WORKSPACE" --pair "$PAIR_ID" \
+  --kind finding --issue validation-1 --request-id finding-1 --prompt-file - <<'EOF'
+Validate the missing field before saving
+
+The save path accepts a missing required field. Reject it at the input boundary
+and send the focused regression result.
+EOF
+```
+
+| Kind | Sender | Recipient | Issue |
+| --- | --- | --- | --- |
+| `finding` | Reviewer | Implementer | Required. Use the same ID for a follow-up. |
+| `evidence` | Implementer | Reviewer | Required. Include the scoped fix and test results. |
+| `resolved` | Reviewer | Implementer | Required. Closes the issue after evidence review. |
+| `complete` | Reviewer | Main | Omit. Summarize acceptance evidence and remaining gaps after all findings are resolved. |
+| `escalate` | Either participant | Main | Optional. Use an existing issue ID or escalate the whole pair. |
+
+Each issue allows two fix rounds. A further finding on that issue goes to Main
+as an escalation. Escalate disagreements or scope questions with a specific
+decision request. Completion and escalation end the exchange. Reviewers remain
+read-only, collaboration turns run without delegation, and Main retains formal
+acceptance, review dispatch and Git delivery.
+
+Send uses `--behavior steer` by default. Use `--behavior queue` or `--queue` to
+queue the turn. Choose a unique request ID per message. To retry, reuse the ID
+with the same sender, kind, issue, delivery behavior and prompt. Acknowledged
+replays return `already-sent`. If delivery is uncertain, inspect the private
+journal via explicit status and have Main reconcile the outcome in Paseo. Flow
+blocks additional sends on that pair so a retry cannot duplicate a turn.
+
+```sh
+paseo-flow collab status --workspace "$WORKSPACE" --pair "$PAIR_ID"
+paseo-flow collab close --workspace "$WORKSPACE" --session "$MAIN_UUID" --pair "$PAIR_ID"
+```
+
+Explicit status shows the issue states and delivery receipts without prompt
+content. Only Main can revoke the pair, including when a participant becomes
+stale. A fresh pair after revocation requires a fresh dispatch binding. Local
+launchers get the same commands through `router.add_commands` and
+`router.entry`. Use the same private routing journal and policy as the two
+original dispatches.
+
 ## Using the core from a local launcher
 
 The CLI uses a built-in policy. A separate Python launcher can reuse its

@@ -1,0 +1,315 @@
+"""Collaboration through the public parser, router, and locked journal."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import io
+import json
+import os
+from pathlib import Path
+from threading import Event
+import unittest
+from unittest.mock import patch
+from uuid import UUID
+
+from paseo_flow import cli, router
+from test_router import Paseo
+
+
+class UUIDPaseo(Paseo):
+    def __call__(self, tool, **args):
+        result = super().__call__(tool, **args)
+        if tool == "create_agent":
+            temporary = result["agentId"]
+            agent = str(UUID(int=len(self.agents)))
+            self.agents[agent] = {**self.agents.pop(temporary), "agentId": agent}
+            return {"agentId": agent}
+        return result
+
+
+class CollaborationTests(unittest.TestCase):
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+        self.brief = self.directory / "brief"
+        self.brief.write_text("Project｜Investigate the issue\n\nPrivate prompt body.", encoding="utf-8")
+        self.paseo = UUIDPaseo()
+        self.paseo.add("Implementer", "codex", "example")
+        self.paseo.add("Reviewer", "codex", "review-example")
+        self.paseo.add("Fallback Reviewer", "codex", "fallback-example")
+        self.root = str(UUID(int=1))
+        self.other = str(UUID(int=100))
+        for agent in (self.root, self.other):
+            self.paseo.agents[agent] = {
+                "agentId": agent, "workspaceId": "work", "status": "idle", "labels": {},
+            }
+        self.transport = self.paseo
+        self.policy = replace(
+            router.DEFAULT_POLICY, transport_loader=lambda: self.transport,
+            routes_path_fn=lambda: self.directory / "routes.json",
+            role_prompt_fn=lambda _role: None, config_stamp_fn=lambda: {},
+        )
+        env = patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.implementer = self.dispatch("implementation-agent", "implementation")["agent"]
+        self.reviewer = self.dispatch("diff-review-agent", "review", "--frame", "branch@one")["agent"]
+
+    def entry(self, *argv):
+        return router.entry(cli.parser().parse_args(argv), self.directory, cli.private_directory,
+                            policy=self.policy)[0]
+
+    def dispatch(self, role, task, *extra, sender=None, workspace="work", ok=True):
+        result = self.entry("dispatch", role, "--workspace", workspace, "--session", sender or self.root,
+                            "--task", task, "--prompt-file", str(self.brief), *extra)
+        self.assertEqual(result["ok"], ok, result)
+        return result
+
+    def call(self, action, sender, *extra, workspace="work", ok=True):
+        result = self.entry("collab", action, "--workspace", workspace, "--session", sender, *extra)
+        self.assertEqual(result["ok"], ok, result)
+        return result
+
+    def pair(self, *, sender=None, task="implementation", frame="branch@one",
+             implementer=None, reviewer=None, ok=True):
+        return self.call(
+            "pair", sender or self.root, "--task", task, "--review-task", "review", "--frame", frame,
+            "--implementer", implementer or self.implementer, "--reviewer", reviewer or self.reviewer,
+            ok=ok,
+        )
+
+    def send(self, pair, sender, kind, request, *, issue="ISSUE-1", prompt=None, ok=True, extra=()):
+        issue_args = ["--issue", issue] if issue is not None else []
+        return self.call("send", sender, "--pair", pair, "--kind", kind, "--request-id", request,
+                         "--prompt-file", prompt or str(self.brief), *issue_args, *extra, ok=ok)
+
+    def journal(self):
+        path = self.directory / "routing" / f"{router.digest(None, None)}.json"
+        return path, json.loads(path.read_text())
+
+    def change_state(self, edit):
+        path, journal = self.journal()
+        edit(journal)
+        path.write_text(json.dumps(journal), encoding="utf-8")
+
+    def test_round_trip_discovery_stdin_structured_body_and_completion(self):
+        self.call("status", self.reviewer, ok=False)
+        pair = self.pair()["pairId"]
+        self.assertEqual(self.pair(), {"ok": True, "pairId": pair, "action": "already-paired"})
+        self.assertEqual(self.call("status", self.reviewer), {"ok": True, "pairId": pair})
+        self.assertEqual(self.call("status", self.implementer), {"ok": True, "pairId": pair})
+        self.call("status", self.root, ok=False)
+        self.call("status", self.other, ok=False)
+        self.call("status", self.reviewer, workspace="other", ok=False)
+        for _ in range(2):
+            with patch("sys.stdin", io.StringIO("Checks｜Fix the mismatch\n\n```md\n# Example\n```\n")):
+                result = self.send(pair, self.reviewer, "finding", "finding-1", prompt="-")
+        self.assertEqual(result["action"], "already-sent")
+        delivery = self.paseo.steps("send_agent_prompt")[-1]
+        self.assertEqual(delivery["agentId"], self.implementer)
+        self.assertEqual(delivery["callerAgentId"], self.reviewer)
+        self.assertEqual(delivery["activeTurnBehavior"], "steer")
+        self.assertEqual(delivery["prompt"].splitlines()[0], "Checks｜Fix the mismatch")
+        self.assertIn("Do not delegate", delivery["prompt"])
+        self.assertIn("--kind evidence", delivery["prompt"])
+        self.assertIn("--prompt-file -", delivery["prompt"])
+        self.assertTrue(delivery["prompt"].endswith("```md\n# Example\n```\n"))
+        self.send(pair, self.reviewer, "finding", "finding-1", ok=False)
+        self.send(pair, self.implementer, "evidence", "evidence-1", extra=("--behavior", "queue"))
+        delivery = self.paseo.steps("send_agent_prompt")[-1]
+        self.assertEqual(delivery["agentId"], self.reviewer)
+        self.assertEqual(delivery["activeTurnBehavior"], "queue")
+        self.assertIn("Stay read-only", delivery["prompt"])
+        self.assertIn("--kind complete", delivery["prompt"])
+        self.send(pair, self.reviewer, "resolved", "resolved-1")
+        self.send(pair, self.reviewer, "complete", "completion", issue=None)
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[-1]["agentId"], self.root)
+        result = self.call("status", self.root, "--pair", pair)
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(result["issues"], {"ISSUE-1": {"state": "resolved", "round": 1}})
+        self.assertEqual([message["kind"] for message in result["events"]],
+                         ["finding", "evidence", "resolved", "complete"])
+        path, _ = self.journal()
+        self.assertNotIn("Private prompt body.", path.read_text())
+        self.assertNotIn("# Example", path.read_text())
+        self.assertNotIn("fingerprint", json.dumps(result))
+
+    def test_two_round_cap_and_issue_order(self):
+        pair = self.pair()["pairId"]
+        self.send(pair, self.reviewer, "finding", "f1")
+        self.send(pair, self.reviewer, "finding", "f2", ok=False)
+        self.send(pair, self.reviewer, "resolved", "r", ok=False)
+        self.send(pair, self.reviewer, "complete", "c", issue=None, ok=False)
+        self.send(pair, self.implementer, "evidence", "e1")
+        self.send(pair, self.reviewer, "finding", "f2")
+        self.send(pair, self.implementer, "evidence", "e2")
+        receipt = self.send(pair, self.reviewer, "finding", "f3")
+        self.assertEqual(receipt["kind"], "escalate")
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[-1]["agentId"], self.root)
+        status = self.call("status", self.root, "--pair", pair)
+        self.assertEqual(status["state"], "escalated")
+        self.assertEqual(status["issues"]["ISSUE-1"]["round"], 2)
+        self.send(pair, self.reviewer, "finding", "f4", issue="NEW", ok=False)
+
+    def test_role_scope_parent_and_revocation(self):
+        wrong = self.dispatch("implementer", "unrelated")["agent"]
+        child_task = router.subtask_prefix("work", "implementation", self.implementer) + "sub"
+        delegated = self.dispatch("small-implementer", child_task, sender=self.implementer)["agent"]
+        self.pair(sender=self.other, ok=False)
+        self.pair(sender=self.implementer, ok=False)
+        self.pair(implementer=wrong, ok=False)
+        self.pair(implementer=delegated, task=child_task, ok=False)
+        self.pair(reviewer=wrong, ok=False)
+        self.pair(frame="wrong-frame", ok=False)
+        self.pair(reviewer=self.implementer, ok=False)
+        pair = self.pair()["pairId"]
+        self.send(pair, self.other, "finding", "foreign", ok=False)
+        self.send(pair, self.root, "finding", "main-send", ok=False)
+        self.send(pair, self.implementer, "finding", "wrong-role", ok=False)
+        self.send(pair, self.reviewer, "evidence", "wrong-role", ok=False)
+        self.call("close", self.reviewer, "--pair", pair, ok=False)
+        with patch.dict(os.environ, {"PASEO_AGENT_ID": self.implementer}):
+            self.send(pair, self.reviewer, "finding", "identity-conflict", ok=False)
+        self.paseo.agents[self.reviewer]["parentAgentId"] = self.other
+        self.call("status", self.reviewer, ok=False)
+        self.send(pair, self.implementer, "escalate", "changed-parent", issue=None, ok=False)
+        self.call("close", self.root, "--pair", pair)
+        self.paseo.agents[self.reviewer]["parentAgentId"] = self.root
+        self.send(pair, self.reviewer, "finding", "closed", ok=False)
+        self.pair(ok=False)
+
+    def test_live_labels_retired_pending_ambiguous_and_changed_receipts(self):
+        pair = self.pair()["pairId"]
+        def blocked():
+            self.send(pair, self.reviewer, "finding", "finding", ok=False)
+            self.call("status", self.reviewer, ok=False)
+
+        labels = self.paseo.agents[self.implementer]["labels"]
+        labels["paseo-flow-extra"] = "changed"
+        blocked()
+        del labels["paseo-flow-extra"]
+        frame = router.digest("work", "review")
+        reviewer_scope = self.paseo.agents[self.reviewer]["labels"][router.SCOPE]
+
+        def set_frame(state, key, value):
+            state["tasks"][frame]["frames"][reviewer_scope][key] = value
+
+        self.change_state(lambda state: set_frame(state, "retired", ["Reviewer"]))
+        blocked()
+        self.change_state(lambda state: set_frame(state, "retired", []))
+        self.change_state(lambda state: state["tasks"][frame].update(pending={"stage": "send"}))
+        blocked()
+        self.change_state(lambda state: state["tasks"][frame].pop("pending"))
+        self.change_state(lambda state: state["dispatchRecords"][self.reviewer].update(ambiguous=True))
+        blocked()
+        self.change_state(lambda state: state["dispatchRecords"][self.reviewer].pop("ambiguous"))
+        ambiguous = self.other
+        self.paseo.agents[ambiguous] = {**self.paseo.agents[self.reviewer], "workspaceId": "other"}
+        blocked()
+        del self.paseo.agents[ambiguous]
+        self.dispatch("diff-review-agent", "review", "--frame", "branch@one", "--delta", "1")
+        blocked()
+
+    def test_uncertain_delivery_is_checkpointed_and_never_retried(self):
+        pair = self.pair()["pairId"]
+        sends = []
+
+        def fail(tool, **args):
+            if tool == "send_agent_prompt":
+                _, state = self.journal()
+                event = state["collabPairs"][pair]["events"]["failed"]
+                self.assertEqual(event["deliveryStatus"], "uncertain")
+                sends.append(args)
+                raise RuntimeError("Private transport output")
+            return self.paseo(tool, **args)
+
+        self.transport = fail
+        error = self.send(pair, self.reviewer, "finding", "failed", ok=False)
+        self.assertIn("delivery uncertain", error["reason"])
+        self.assertNotIn("Private", json.dumps(error))
+        self.send(pair, self.reviewer, "finding", "failed", ok=False)
+        self.send(pair, self.reviewer, "finding", "other", ok=False)
+        self.assertEqual(len(sends), 1)
+        status = self.call("status", self.root, "--pair", pair)
+        self.assertEqual(status["events"][0]["deliveryStatus"], "uncertain")
+        self.assertEqual(status["issues"], {})
+        self.call("close", self.root, "--pair", pair)
+
+    def test_concurrent_replay_delivers_once_and_serializes_revocation(self):
+        pair = self.pair()["pairId"]
+        entered, release, replaying = Event(), Event(), Event()
+
+        def hold(tool, **args):
+            if tool == "send_agent_prompt":
+                entered.set()
+                if not release.wait(3):
+                    raise AssertionError("test did not release send")
+            return self.paseo(tool, **args)
+
+        def replay():
+            replaying.set()
+            return self.send(pair, self.reviewer, "finding", "concurrent")
+
+        self.transport = hold
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.send, pair, self.reviewer, "finding", "concurrent")
+            try:
+                self.assertTrue(entered.wait(3))
+                second = pool.submit(replay)
+                self.assertTrue(replaying.wait(3))
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+            self.assertEqual(first.result()["action"], "sent")
+            self.assertEqual(second.result()["action"], "already-sent")
+            entered.clear()
+            release.clear()
+            evidence = pool.submit(self.send, pair, self.implementer, "evidence", "second-in-flight")
+            try:
+                self.assertTrue(entered.wait(3))
+                revocation = pool.submit(self.call, "close", self.root, "--pair", pair)
+                self.assertFalse(revocation.done())
+            finally:
+                release.set()
+            self.assertEqual(evidence.result()["action"], "sent")
+            self.assertEqual(revocation.result()["action"], "closed")
+        self.send(pair, self.reviewer, "resolved", "after-revocation", ok=False)
+        self.assertEqual(len(self.paseo.steps("send_agent_prompt")), 4)
+
+    def test_default_home_alias_discovers_same_pair(self):
+        with patch.dict(os.environ, {"PASEO_HOME": str(Path.home() / ".paseo")}):
+            pair = self.pair()["pairId"]
+            self.assertEqual(self.call("status", self.reviewer)["pairId"], pair)
+            self.send(pair, self.reviewer, "finding", "from-alias", extra=("--queue",))
+        self.assertEqual(self.call("status", self.implementer)["pairId"], pair)
+
+    def test_ambiguous_discovery_returns_no_pair_data(self):
+        pair = self.pair()["pairId"]
+        duplicate = "f" * 32
+        self.change_state(lambda state: state["collabPairs"].update(
+            {duplicate: state["collabPairs"][pair]},
+        ))
+        result = self.call("status", self.reviewer, ok=False)
+        self.assertEqual(set(result), {"ok", "reason"})
+        self.assertIn("no unique active collaboration", result["reason"])
+
+    def test_explicit_escalation_only_delivers_to_main(self):
+        pair = self.pair()["pairId"]
+        self.paseo.calls.clear()
+        receipt = self.send(pair, self.implementer, "escalate", "scope", issue=None)
+        self.assertEqual(receipt["to"], "root")
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[0]["agentId"], self.root)
+        self.assertEqual({tool for tool, _ in self.paseo.calls},
+                         {"send_agent_prompt", "get_agent_status", "list_agents"})
+
+    def test_structural_headline_preserves_opaque_body(self):
+        pair = self.pair()["pairId"]
+        source = "```sh\n# Raw structure\necho test\n```\n"
+        with patch("sys.stdin", io.StringIO(source)):
+            self.send(pair, self.reviewer, "finding", "structured", prompt="-")
+        prompt = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+        self.assertFalse(prompt.startswith("```"))
+        self.assertLess(prompt.index("Do not delegate"), prompt.index(source))
+        self.assertTrue(prompt.endswith(source))

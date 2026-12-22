@@ -145,6 +145,9 @@ def paseo_config():
 
 
 def add_commands(commands, *, policy=None):
+    from . import collab
+
+    collab.add_command(commands)
     p = policy or DEFAULT_POLICY
     for command in ("select-profile", "dispatch", "recover"):
         cli = commands.add_parser(command, allow_abbrev=False)
@@ -632,31 +635,7 @@ def guard_parts(role, review, *, workspace=None, task=None, caller=None, delegat
     return static, dynamic
 
 
-def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, delegated=False,
-                delegable=True, policy=None, guards=None, static_at_launch=False):
-    p = policy or DEFAULT_POLICY
-    if is_create and review and args.delta is not None:
-        if full_prompt is None:
-            raise Blocked("fresh review requires --full-prompt-file")
-        prompt = full_prompt
-    static, dynamic = guards if guards is not None else guard_parts(
-        args.role, review, workspace=args.workspace, task=args.task, caller=agent,
-        delegated=delegated, delegable=delegable, policy=p,
-    )
-    resident = p.resident is not None and args.role in p.resident.roles
-    turn_text = None
-    if resident and p.resident.turn_prompt is not None:
-        turn_text, _ = p.resident.turn_prompt(args.role)
-
-    reporting = ""
-    if args.role in IMPLEMENTER_ROLES | p.delegating_implementers:
-        reporting = IMPLEMENTER_REPORTING_POLICY
-        static = after_leading_rule(static, reporting)
-        # Accept only the old exact reporting prefix, before any task content.
-        legacy_body = after_leading_rule(prompt, reporting)
-        if legacy_body.strip():
-            prompt = legacy_body
-
+def split_headline(prompt):
     lines = prompt.splitlines(keepends=True)
     index, first = next((i, line) for i, line in enumerate(lines) if line.strip())
     headline = first.strip()
@@ -683,6 +662,35 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
         elif standalone:
             body = remaining.lstrip("\r\n")
 
+    return headline, body
+
+
+def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, delegated=False,
+                delegable=True, policy=None, guards=None, static_at_launch=False):
+    p = policy or DEFAULT_POLICY
+    if is_create and review and args.delta is not None:
+        if full_prompt is None:
+            raise Blocked("fresh review requires --full-prompt-file")
+        prompt = full_prompt
+    static, dynamic = guards if guards is not None else guard_parts(
+        args.role, review, workspace=args.workspace, task=args.task, caller=agent,
+        delegated=delegated, delegable=delegable, policy=p,
+    )
+    resident = p.resident is not None and args.role in p.resident.roles
+    turn_text = None
+    if resident and p.resident.turn_prompt is not None:
+        turn_text, _ = p.resident.turn_prompt(args.role)
+
+    reporting = ""
+    if args.role in IMPLEMENTER_ROLES | p.delegating_implementers:
+        reporting = IMPLEMENTER_REPORTING_POLICY
+        static = after_leading_rule(static, reporting)
+        # Accept only the old exact reporting prefix, before any task content.
+        legacy_body = after_leading_rule(prompt, reporting)
+        if legacy_body.strip():
+            prompt = legacy_body
+
+    headline, body = split_headline(prompt)
     return "\n\n".join(filter(None, (
         headline, dynamic, None if static_at_launch else static, turn_text,
         None if static_at_launch else reporting, body,
@@ -1313,11 +1321,13 @@ class Router:
         return candidates[0] if candidates else None
 
     def run(self, args):
-        from . import ops
+        from . import collab, ops
 
         p = self.policy
         resident_cfg = p.resident
         self._delegated = None
+        if args.command == "collab":
+            return collab.run(self, args)
         if args.command in p.diagnostic_commands:
             if p.ops_runner is not None:
                 return p.ops_runner(self, args)
@@ -2128,6 +2138,11 @@ def routing_stem(directory, args, *, policy=None, load_json_fn=None):
     host, home = os.getenv("PASEO_HOST"), os.getenv("PASEO_HOME")
     current = digest(host, home)
     default = str(Path.home() / ".paseo")
+    if args.command == "collab" and home in (None, default):
+        from . import collab
+
+        other = digest(host, default if home is None else None)
+        return collab.journal_stem(directory, args, reader, current, other)
     if (
         home not in (None, default)
         or args.command not in {"dispatch", "recover"}
@@ -2286,9 +2301,10 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
                 def call(name, **kw):
                     return paseo_transport.call(name, config=t_cfg, **kw)
 
-        args.session = args.session or os.getenv("PASEO_AGENT_ID")
-        if not args.session or not args.session.strip():
-            raise Blocked("supply a stable --session or run in a Paseo agent")
+        if args.command != "collab":
+            args.session = args.session or os.getenv("PASEO_AGENT_ID")
+            if not args.session or not args.session.strip():
+                raise Blocked("supply a stable --session or run in a Paseo agent")
         directory = cache / "routing"
         private_directory(directory, create=True)
         stem = routing_stem(directory, args, policy=p, load_json_fn=reader)
@@ -2302,7 +2318,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None):
         diagnostic = args.command in p.diagnostic_commands
         nested_caller = (
             None
-            if (is_resident or diagnostic)
+            if (is_resident or diagnostic or args.command == "collab")
             else _shared_nested_caller(path, args, policy=p, load_json_fn=reader)
         )
         with ExitStack() as stack:
