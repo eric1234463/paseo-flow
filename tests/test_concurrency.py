@@ -5,6 +5,9 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -172,6 +175,49 @@ class NestedConcurrencyTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         impl = out["agent"]
         return impl, router.subtask_prefix("ws", task, impl)
+
+    def test_routing_files_are_private_under_permissive_umask(self):
+        tests_dir = Path(__file__).resolve().parent
+        script = """
+import unittest
+from test_concurrency import NestedConcurrencyTests
+
+case = NestedConcurrencyTests("check_routing_file_modes")
+result = unittest.TextTestRunner().run(case)
+raise SystemExit(not result.wasSuccessful())
+"""
+        child = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=tests_dir.parent,
+            env={**os.environ, "PYTHONPATH": str(tests_dir)}, umask=0,
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+
+    def check_routing_file_modes(self):
+        self.assertEqual(stat.S_IMODE(self.prompt.stat().st_mode), 0o666)
+        temp_modes = set()
+        fsync = os.fsync
+
+        def record_temp_mode(fd):
+            temp_modes.add(stat.S_IMODE(os.fstat(fd).st_mode))
+            fsync(fd)
+
+        with patch.object(os, "fsync", record_temp_mode):
+            impl, prefix = self.make_impl("MODE")
+            result, code = self.run_entry([
+                "dispatch", "reader", "--session", impl, "--workspace", "ws", "--task", prefix + "modes",
+                "--prompt-file", str(self.sub_prompt),
+            ])
+            self.assertEqual(code, 0, result)
+        self.assertTrue(any((self.cache / "routing").glob("caller-*.lock")))
+        self.assertTrue(any((self.cache / "routing").glob("task-*.lock")))
+        with self.subTest("temporary journal before rename"):
+            self.assertEqual(temp_modes, {0o600})
+        with self.subTest("published journal"):
+            self.assertEqual(stat.S_IMODE(self.journal_path().stat().st_mode), 0o600)
+        with self.subTest("routing locks"):
+            locks = (self.cache / "routing").glob("*.lock")
+            self.assertEqual({stat.S_IMODE(lock.stat().st_mode) for lock in locks}, {0o600})
 
     def test_independent_implementers_overlap_and_preserve_all_receipts(self):
         i1, p1 = self.make_impl("TASK-1")

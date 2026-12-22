@@ -225,6 +225,10 @@ def load_json(path, default):
         return default
 
 
+def _open_routing_file(path, mode, *, encoding=None):
+    return open(path, mode, encoding=encoding, opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
 def route_override(role, *, policy=None):
     p = policy or DEFAULT_POLICY
     path = p.routes_path_fn() if p.routes_path_fn is not None else config_dir() / "routes.json"
@@ -2606,15 +2610,15 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None,
                     args.workspace,
                     args.task,
                 )
-                ticket_lock = stack.enter_context((directory / lock_file).open("a"))
+                ticket_lock = stack.enter_context(_open_routing_file(directory / lock_file, "a"))
                 fcntl.flock(ticket_lock, fcntl.LOCK_EX)
             elif nested_caller:
                 caller_lock = stack.enter_context(
-                    (directory / f"caller-{stem}-{digest(nested_caller)}.lock").open("a")
+                    _open_routing_file(directory / f"caller-{stem}-{digest(nested_caller)}.lock", "a")
                 )
                 fcntl.flock(caller_lock, fcntl.LOCK_EX)
                 task_lock = stack.enter_context(
-                    (directory / f"task-{stem}-{digest(args.workspace, args.task)}.lock").open("a")
+                    _open_routing_file(directory / f"task-{stem}-{digest(args.workspace, args.task)}.lock", "a")
                 )
                 fcntl.flock(task_lock, fcntl.LOCK_EX)
             selected = known if collaboration or dispatch or doctor else {stem}
@@ -2622,7 +2626,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None,
             # Delegated dispatches retain shared locks and per-caller/task isolation.
             if not diagnostic:
                 for journal in sorted(selected):
-                    lock = stack.enter_context((directory / f"{journal}.lock").open("a"))
+                    lock = stack.enter_context(_open_routing_file(directory / f"{journal}.lock", "a"))
                     fcntl.flock(lock, fcntl.LOCK_SH if nested_caller else fcntl.LOCK_EX)
             states = {journal: reader(directory / f"{journal}.json", {}) for journal in selected}
             for snapshot in states.values():
@@ -2679,7 +2683,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None,
                 payload["journalHome"] = binding
                 temp = directory / uuid4().hex
                 try:
-                    with temp.open("x", encoding="utf-8") as stream:
+                    with _open_routing_file(temp, "x", encoding="utf-8") as stream:
                         json.dump(payload, stream, separators=(",", ":"))
                         stream.flush()
                         os.fsync(stream.fileno())
@@ -2692,7 +2696,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None,
                 nonlocal baseline
                 if doctor:
                     raise Blocked("doctor is read-only")
-                with (directory / f"commit-{stem}.lock").open("a") as commit_lock:
+                with _open_routing_file(directory / f"commit-{stem}.lock", "a") as commit_lock:
                     fcntl.flock(commit_lock, fcntl.LOCK_EX)
                     if nested_caller is None:
                         atomic_write(state)
