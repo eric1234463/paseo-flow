@@ -129,6 +129,8 @@ created with the current fixed rules. When that evidence is missing or
 no longer matches, the brief carries the full current guard, including the
 Implementer reporting policy where applicable. Delegation scope and resident
 turn permissions are evaluated for each send, including after recovery.
+Only standalone directives outside examples count toward the launch rules.
+Proofs created before this composition check use the full per-turn guard.
 
 Implementers work independently without routine progress, acknowledgements,
 or reports of self-resolvable failures. Escalate only a needed decision or

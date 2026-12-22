@@ -425,6 +425,97 @@ class RoutingTests(unittest.TestCase):
         self.assertNotIn(router.IMPLEMENTER_REPORTING_POLICY, sent)
         self.assertTrue(sent.endswith("Do not change the supplied brief."))
 
+    def test_launch_read_only_rule_is_not_satisfied_by_examples(self):
+        rule = router.READ_ONLY
+        self.paseo.profiles["Reviewer"]["systemPrompt"] = (
+            f"Example of an obsolete instruction: “{rule}”\n\n"
+            f"> {rule}\n\nExample:\n\n{rule}\n\n"
+            f"```md\n\n{rule}\n\n```\n\n<pre>\n\n{rule}\n\n</pre>"
+        )
+        self.review()
+        launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
+        self.assertTrue(launch.endswith(f"\n\n{rule}"))
+
+    def test_launch_proof_requires_effective_composed_rules(self):
+        rule = router.READ_ONLY
+        profile_text = f"Unfinished example\n\n~~~md\n\n{rule}"
+        self.paseo.profiles["Reader"]["systemPrompt"] = profile_text
+        first = self.route("reader", task="plain")
+        launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
+        self.assertTrue(launch.startswith(f"{router.LEAF}\n\n{rule}\n\n"))
+        self.assertTrue(launch.endswith(profile_text))
+        self.assertIn("launchRules", self.state["dispatchRecords"][first["agent"]])
+
+        policy = replace(router.DEFAULT_POLICY, split_guard_fn=lambda *args, **kw: (
+            f"```md\n\n{rule}\n\n```", "Preserve the turn instructions.",
+        ))
+        second = self.route("reader", task="unverifiable", policy=policy)
+        self.assertNotIn("launchRules", self.state["dispatchRecords"][second["agent"]])
+        sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+        self.assertIn(rule, sent)
+        self.assertIn("Preserve the turn instructions.", sent)
+
+    def test_reporting_policy_preserves_code_fences_in_source_and_turn_text(self):
+        reporting = router.IMPLEMENTER_REPORTING_POLICY
+        example = f"```md\n\n{reporting}\n\n```"
+        profile_text = f"{reporting}\n\nProfile example\n\n{example}"
+        override_text = f"Role example\n\n{example}"
+        self.paseo.profiles["Implementer"]["systemPrompt"] = profile_text
+        (self.root / "implementer.md").write_text(override_text, encoding="utf-8")
+        self.prompt.write_text(f"Check the examples\n\n{example}\n", encoding="utf-8")
+        resident = router.ResidentPolicy(
+            roles=frozenset({"implementer"}), scope_role="resident-implementer",
+            profile_name="Implementer", normalize_task=lambda task: task,
+            reject_non_resident_task=lambda task: None, find_candidate=None, lock_name=None,
+            turn_prompt=lambda role: (f"Turn example\n\n{example}", None),
+        )
+        policy = replace(router.DEFAULT_POLICY, resident=resident)
+        args = cli.parser().parse_args(["dispatch", "implementer", "--workspace", "ws", "--task", "task"])
+        brief = router.build_brief(args, False, f"Check the examples\n\n{example}\n", None, True, policy=policy)
+        self.route("implementer")
+        launch = self.paseo.steps("create_agent")[-1]["settings"]["systemPrompt"]
+        sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+        with self.subTest(source="launch"):
+            self.assertEqual(launch.count(example), 2)
+            self.assertEqual(launch.count(reporting), 3)
+            self.assertIn(override_text, launch)
+        with self.subTest(source="body"):
+            self.assertTrue(sent.endswith(f"{example}\n"))
+        with self.subTest(source="turn"):
+            self.assertIn(f"Turn example\n\n{example}", brief)
+            self.assertTrue(brief.endswith(f"{example}\n"))
+
+    def test_launch_proof_requires_complete_creation_record(self):
+        first = self.route("reader")
+        child = first["agent"]
+        records = self.state["dispatchRecords"]
+        original = records[child]
+        for field, value in (
+            ("labels", {k: v for k, v in original["labels"].items() if k != router.REQUEST}),
+            ("labels", {**original["labels"], router.REQUEST: "conflicting-attempt"}),
+            ("root", "conflicting-root"), ("session", None), ("task", "conflicting-task"),
+            ("taskKey", None), ("agent", "conflicting-agent"), ("depth", True),
+        ):
+            with self.subTest(field=field, value=value):
+                records[child] = {**original, field: value}
+                if value is None:
+                    del records[child][field]
+                self.prompt.write_text(f"Verify {field}: {value}", encoding="utf-8")
+                followup = self.route("reader")
+                self.assertEqual((followup["action"], followup["agent"]), ("reuse", child))
+                self.assertIn(router.READ_ONLY, self.paseo.steps("send_agent_prompt")[-1]["prompt"])
+
+    def test_review_deduplicates_plain_standalone_headline(self):
+        self.prompt.write_text("Review the changes\n\nCheck the assertions.\n", encoding="utf-8")
+        self.review()
+        sent = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+        self.assertEqual(sent, "Review the changes\n\nCheck the assertions.\n")
+        for frame in ("Frame: locked\n\nCheck the assertions.\n", "1. Review\n\nCheck the assertions.\n"):
+            with self.subTest(frame=frame):
+                self.prompt.write_text(frame, encoding="utf-8")
+                self.review(task=frame.splitlines()[0])
+                self.assertTrue(self.paseo.steps("send_agent_prompt")[-1]["prompt"].endswith(frame))
+
     def test_launch_proof_is_bound_to_agent_and_static_guard_version(self):
         static = f"{router.LEAF}\n\n{router.READ_ONLY}"
 
@@ -517,8 +608,9 @@ class RoutingTests(unittest.TestCase):
             message = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
             return result, message
 
-        first, message = dispatch(roles[0], "Read the record")
-        self.assertEqual(message, f"Read the record\n\n{permissions[roles[0]]}\n\nRole instructions for {roles[0]}.")
+        first, message = dispatch(roles[0], "Read the record\n\nInspect only the current revision.\n")
+        self.assertEqual(message, f"Read the record\n\n{permissions[roles[0]]}\n\n"
+                         f"Role instructions for {roles[0]}.\n\nInspect only the current revision.\n")
         child = first["agent"]
         saved_record = self.state["dispatchRecords"][child].copy()
         self.assertIn("launchRules", saved_record)
@@ -549,10 +641,12 @@ class RoutingTests(unittest.TestCase):
             child, profile, creation_attempt, static,
         )
         _, message = dispatch(roles[1], "Verify a preexisting launch proof")
-        self.assertEqual(
-            message,
-            f"Verify a preexisting launch proof\n\n{permissions[roles[1]]}\n\nRole instructions for {roles[1]}.",
-        )
+        self.assertIn(router.LEAF, message)
+        self.assertIn(permissions[roles[1]], message)
+        self.state["dispatchRecords"][child]["launchRules"] = saved_record["launchRules"]
+        _, message = dispatch(roles[1], "Verify the current launch proof")
+        self.assertEqual(message, f"Verify the current launch proof\n\n{permissions[roles[1]]}\n\n"
+                         f"Role instructions for {roles[1]}.")
         self.assertEqual(len(self.paseo.steps("create_agent")), 1)
 
     def test_long_and_structured_headlines_keep_the_original_prompt(self):

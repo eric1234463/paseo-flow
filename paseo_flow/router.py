@@ -500,6 +500,74 @@ def turn_guard(role, review, *, workspace=None, task=None, caller=None, delegate
     return guard
 
 
+def directive_blocks(text):
+    """Yield standalone Markdown paragraphs outside quoted or fenced examples."""
+    fence = None
+    comment = False
+    literal = None
+    introduced = False
+    start = 0
+    for boundary in re.finditer(r"\r?\n(?:[ \t]*\r?\n)+|\Z", text):
+        block = text[start:boundary.start()]
+        paragraph = block.lstrip("\r\n")
+        eligible = not (
+            fence or comment or literal or introduced or paragraph.startswith((" ", "\t", ">"))
+        )
+        for line in block.splitlines():
+            marker = re.match(r"[ \t]*(?:>\s*|(?:[-+*]|\d+[.)])\s+)*(`{3,}|~{3,})(.*)$", line)
+            if literal:
+                eligible = False
+                if literal in line.lower():
+                    literal = None
+            elif fence or marker:
+                eligible = False
+                if marker:
+                    run, tail = marker.groups()
+                    if not fence and not comment:
+                        fence = run
+                    elif fence and run.startswith(fence) and not tail.strip():
+                        fence = None
+            elif comment or "<!--" in line:
+                eligible = False
+                comment = line.rfind("<!--") > line.rfind("-->") if "<!--" in line else "-->" not in line
+            else:
+                tag = re.match(r"\s*<(pre|code|script|style|textarea)(?:\s|>)", line, re.IGNORECASE)
+                if tag:
+                    eligible = False
+                    close = f"</{tag[1].lower()}>"
+                    literal = None if close in line.lower() else close
+        if eligible and paragraph.strip():
+            yield start, boundary.start(), paragraph.replace("\r\n", "\n").rstrip()
+        introduced = block.rstrip().endswith(":")
+        start = boundary.end()
+
+
+def remove_directive(text, rule):
+    matches = [(start, end) for start, end, block in directive_blocks(text) if block == rule]
+    if not matches:
+        return text
+    kept = []
+    cursor = 0
+    separator = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
+    for start, end in matches:
+        before = text[cursor:start]
+        after = separator.match(text, end)
+        if after:
+            cursor = after.end()
+        else:
+            if end == len(text):
+                before = re.sub(separator.pattern + r"\Z", "", before)
+            cursor = end
+        kept.append(before)
+    kept.append(text[cursor:])
+    return "".join(kept)
+
+
+def fixed_rules_installed(system, static):
+    installed = {block for _, _, block in directive_blocks(system)}
+    return all(not rule or rule in installed for rule in static.split("\n\n"))
+
+
 def guard_parts(role, review, *, workspace=None, task=None, caller=None, delegated=False,
                 delegable=False, policy=None, for_launch=False):
     p = policy or DEFAULT_POLICY
@@ -553,11 +621,10 @@ def guard_parts(role, review, *, workspace=None, task=None, caller=None, delegat
             static += "\n\n" + READ_ONLY + "\n\nReturn at most 8 lines with evidence anchors and gaps."
         elif review:
             static += "\n\n" + READ_ONLY
-    static = static.replace(IMPLEMENTER_REPORTING_POLICY, "").strip()
+    static = remove_directive(static, IMPLEMENTER_REPORTING_POLICY).strip("\r\n")
     if reporting:
         static = "\n\n".join(filter(None, (static, reporting)))
-        if reporting in dynamic:
-            dynamic = dynamic.replace(reporting, "").strip()
+        dynamic = remove_directive(dynamic, reporting)
     return static, dynamic
 
 
@@ -587,11 +654,14 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
         remaining = "".join(lines[index + 1:])
         project, separator, action = headline.partition("｜")
         explicit_headline = separator and re.fullmatch(r"\w[\w .-]*", project) and action.strip()
-        # Keep structured briefs intact unless they begin with an explicit headline.
+        plain_headline = (
+            re.fullmatch(r"\w[\w .,!?…'’()／/，。！？、-]*", headline)
+            and not re.match(r"\d+[.)]\s", headline)
+        )
+        # Keep structured briefs intact unless they begin with a standalone title.
         standalone = (
             not remaining.strip()
-            or (not review and not resident and headline[0].isalnum()
-                and not lines[index + 1].strip())
+            or (plain_headline and not lines[index + 1].strip())
         )
         if explicit_headline:
             body = remaining
@@ -601,13 +671,10 @@ def build_brief(args, review, prompt, full_prompt, is_create, *, agent=None, del
     reporting = ""
     if args.role in IMPLEMENTER_ROLES | p.delegating_implementers:
         reporting = IMPLEMENTER_REPORTING_POLICY
-        static = static.replace(reporting, "").rstrip("\n")
-        if body.startswith(reporting):
-            body = body.removeprefix(reporting).lstrip("\r\n")
-        if reporting in body:
-            body = body.replace(reporting, "")
-        if turn_text and reporting in turn_text:
-            turn_text = turn_text.replace(reporting, "").strip()
+        static = remove_directive(static, reporting)
+        body = remove_directive(body, reporting)
+        if turn_text:
+            turn_text = remove_directive(turn_text, reporting)
 
     return "\n\n".join(filter(None, (
         headline, dynamic, None if static_at_launch else static, turn_text,
@@ -633,15 +700,16 @@ def launch_settings(profile, override, *, static=None):
         if profile_prompt is not None and not isinstance(profile_prompt, str):
             raise Blocked("invalid profile systemPrompt")
         # Keep a single canonical copy for Implementers, including migrated profiles.
-        sources = [
-            text.replace(IMPLEMENTER_REPORTING_POLICY, "").strip("\r\n")
-            if IMPLEMENTER_REPORTING_POLICY in text else text
-            for text in (profile_prompt, override) if text
-        ]
+        sources = [remove_directive(text, IMPLEMENTER_REPORTING_POLICY)
+                   for text in (profile_prompt, override) if text]
         system = "\n\n".join(filter(None, dict.fromkeys(sources)))
-        for rule in static.split("\n\n"):
-            if rule and rule not in system:
-                system = "\n\n".join(filter(None, (system, rule)))
+        installed = {block for _, _, block in directive_blocks(system)}
+        missing = "\n\n".join(dict.fromkeys(
+            rule for rule in static.split("\n\n") if rule and rule not in installed
+        ))
+        combined = "\n\n".join(filter(None, (system, missing)))
+        # An unfinished example in a source can absorb appended text.
+        system = combined if fixed_rules_installed(combined, static) else "\n\n".join(filter(None, (missing, system)))
     if system:
         settings["systemPrompt"] = system
     return settings
@@ -764,7 +832,8 @@ class Router:
             return result["agents"]
         return [agent for agent in result["agents"] if agent.get("workspaceId") == workspace]
 
-    def verify_child_parent(self, agent_id, caller, workspace, expected_labels=None, *, resume=False):
+    def verify_child_parent(self, agent_id, caller, workspace, expected_labels=None, *, resume=False,
+                            include_row=False):
         p = self.policy
         if not isinstance(agent_id, str) or not agent_id:
             raise Blocked(
@@ -830,7 +899,7 @@ class Router:
                     if resident is not None
                     else "cannot verify closed agent identity and persistence; reconcile before retrying"
                 )
-        return snap
+        return (snap, row) if include_row else snap
 
     def verify_workspace(self, workspace, parent_ws, source):
         if not isinstance(workspace, str) or not workspace.strip():
@@ -1418,10 +1487,9 @@ class Router:
 
         share_resident_rules = is_resident and args.role not in p.delegating_implementers
 
-        def launch_proof(choice, static, creation_attempt, *, legacy_role=None):
-            shared = share_resident_rules and legacy_role is None
-            version = "resident-launch-rules-v1" if shared else "launch-rules-v1"
-            role = role_scope if shared else (legacy_role or args.role)
+        def launch_proof(choice, static, creation_attempt):
+            version = "resident-launch-rules-v2" if share_resident_rules else "launch-rules-v2"
+            role = role_scope if share_resident_rules else args.role
             return digest(version, role, scope, args.workspace, caller,
                           choice["agent"], choice["profile"], creation_attempt, static)
 
@@ -1456,8 +1524,8 @@ class Router:
                     choice.pop("resumeOnSend", None)
                     choice.pop("modelSyncDeferred", None)
             resume = is_resident and not creating and bool(choice.get("resumeOnSend"))
-            current = self.verify_child_parent(
-                choice["agent"], caller, args.workspace, labels, resume=resume
+            current, verified_row = self.verify_child_parent(
+                choice["agent"], caller, args.workspace, labels, resume=resume, include_row=True,
             )
             rows = [a for a in inventory if a.get("agentId") == choice["agent"]]
             row = rows[0] if len(rows) == 1 else None
@@ -1483,36 +1551,49 @@ class Router:
                 args.role, review, workspace=args.workspace, task=args.task, caller=choice["agent"],
                 delegated=expected_delegated is not None, delegable=delegable, policy=p,
             )
+            record = {
+                "creating": creating,
+                "agent": choice["agent"],
+                "role": args.role,
+                "workspace": args.workspace,
+                "root": caller,
+                "task": args.task,
+                "taskKey": task_key,
+                "session": session,
+                "depth": 2 if expected_delegated is not None else 1,
+                "labels": dict(labels),
+            }
             proof = None
             if creating:
-                proof = (task.get("pending") or {}).get("launchRules")
-                static_at_launch = proof == launch_proof(choice, guards[0], attempt) or (
-                    share_resident_rules
-                    and proof == launch_proof(choice, guards[0], attempt, legacy_role=args.role)
+                checkpoint = task.get("pending") or {}
+                target = checkpoint.get("choice", {})
+                proof = checkpoint.get("launchRules")
+                static_at_launch = (
+                    checkpoint.get("owner") == caller
+                    and checkpoint.get("workspace") == args.workspace
+                    and checkpoint.get("attempt") == attempt
+                    and checkpoint.get("request") == request
+                    and target.get("action") == "create"
+                    and target.get("profile") == choice["profile"]
+                    and (checkpoint.get("agent") if checkpoint.get("stage") == "create"
+                         else target.get("agent")) == choice["agent"]
+                    and proof == launch_proof(choice, guards[0], attempt)
                 )
             else:
                 records = self.state.get("dispatchRecords", {})
-                record = records.get(choice["agent"]) if isinstance(records, dict) else None
-                row_labels = row.get("labels") if row else None
-                creation_attempt = row_labels.get(p.request_label) if isinstance(row_labels, dict) else None
-                origin_role = record.get("role") if isinstance(record, dict) else None
-                same_resident = (
-                    share_resident_rules and isinstance(origin_role, str)
-                    and origin_role in resident_cfg.roles and origin_role not in p.delegating_implementers
-                    and choice["profile"] == resident_cfg.profile_name
-                )
+                creation = records.get(choice["agent"]) if isinstance(records, dict) else None
+                live_labels = {
+                    key: value for key, value in verified_row["labels"].items()
+                    if isinstance(key, str) and key.startswith(p.label_prefix)
+                }
+                creation_attempt = live_labels.get(p.request_label)
+                creation_labels = {**labels, p.request_label: creation_attempt}
                 static_at_launch = (
-                    isinstance(record, dict)
-                    and record.get("status") == "completed"
-                    and not record.get("ambiguous")
-                    and isinstance(creation_attempt, str)
-                    and (same_resident if share_resident_rules else origin_role == args.role)
-                    and (
-                        record.get("launchRules") == launch_proof(choice, guards[0], creation_attempt)
-                        or (same_resident and record.get("launchRules") == launch_proof(
-                            choice, guards[0], creation_attempt, legacy_role=origin_role,
-                        ))
-                    )
+                    isinstance(creation_attempt, str) and HEX64_RE.fullmatch(creation_attempt)
+                    and live_labels == creation_labels
+                    and self._matches_dispatch_record(creation, record)
+                    and creation["labels"] == creation_labels
+                    and creation.get("launchRules") == launch_proof(choice, guards[0], creation_attempt)
                 )
             brief = build_brief(
                 args,
@@ -1636,18 +1717,6 @@ class Router:
                 ) from None
             if sent.get("deliveryStatus") in ("sent", "queued"):
                 choice["deliveryStatus"] = sent["deliveryStatus"]
-            record = {
-                "creating": creating,
-                "agent": choice["agent"],
-                "role": args.role,
-                "workspace": args.workspace,
-                "root": caller,
-                "task": args.task,
-                "taskKey": task_key,
-                "session": session,
-                "depth": 2 if expected_delegated is not None else 1,
-                "labels": dict(labels),
-            }
             if creating and static_at_launch:
                 record["launchRules"] = proof
             self.complete(
@@ -1958,7 +2027,7 @@ class Router:
             if "parentAgentId" in result and result["parentAgentId"] != caller:
                 raise Blocked("created agent parent mismatch; reconcile in Paseo before retrying")
             choice["agent"] = agent
-            if not any(
+            if fixed_rules_installed(settings.get("systemPrompt", ""), launch_static) and not any(
                 a.get("agentId") == agent or a.get("labels", {}).get(p.request_label) == attempt
                 for a in verified_agents
             ):
@@ -1989,7 +2058,14 @@ class Router:
         if not isinstance(existing, dict) or existing.get("ambiguous"):
             records[agent_id] = {"agent": agent_id, "ambiguous": True}
             return
+        if not self._matches_dispatch_record(existing, record):
+            records[agent_id] = {**existing, "ambiguous": True}
+
+    def _matches_dispatch_record(self, existing, expected):
+        if not isinstance(existing, dict) or existing.get("ambiguous"):
+            return False
         p = self.policy
+        creating = expected["creating"]
         old_role, new_role = existing.get("role"), expected["role"]
         resident_alias = (
             not creating and p.resident is not None
@@ -1997,7 +2073,7 @@ class Router:
             and old_role not in p.delegating_implementers and new_role not in p.delegating_implementers
             and expected["labels"][p.profile_label] == p.resident.profile_name
         )
-        same = (
+        return (
             existing.get("status") == "completed"
             and existing.get("agent") == expected["agent"]
             and (old_role == new_role or resident_alias)
@@ -2013,8 +2089,6 @@ class Router:
             and existing["labels"].get(self.policy.profile_label) == expected["labels"][self.policy.profile_label]
             and (not creating or existing["labels"] == expected["labels"])
         )
-        if not same:
-            records[agent_id] = {**existing, "ambiguous": True}
 
     def complete(self, task, frame, attempt, choice, retired, delta, record=None):
         del task["pending"]
