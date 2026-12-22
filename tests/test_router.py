@@ -326,6 +326,7 @@ class RoutingTests(unittest.TestCase):
     def test_behavior_and_delivery_ack_on_running_reuse(self):
         first = self.route("reader")
         self.assertEqual(self.paseo.steps("send_agent_prompt")[0]["activeTurnBehavior"], "steer")
+        self.assertEqual(self.paseo.steps("send_agent_prompt")[0]["callerAgentId"], self.caller)
         self.assertEqual(first["deliveryStatus"], "queued")  # Trust the daemon, not the requested mode.
 
         self.paseo.agents[first["agent"]]["status"] = "running"

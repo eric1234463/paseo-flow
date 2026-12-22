@@ -1,5 +1,6 @@
 """Local Paseo CLI transport. Keep prompt bodies and daemon output off stdout."""
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 import datetime
 import json
@@ -15,6 +16,8 @@ from .discovery import NOTE_PREFIX, sources_for
 from .router import DEFAULT_ACTIVE_TURN_BEHAVIOR, REQUEST, UUID_RE, config_dir
 
 HERE = Path(__file__).resolve().parent
+# Keep existing positional cli_fn wrappers compatible without mutating os.environ.
+_SEND_CALLER: ContextVar[str | None] = ContextVar("paseo_send_caller", default=None)
 
 
 @dataclass(frozen=True)
@@ -47,7 +50,7 @@ def _load_usage_sources(config=None):
     return data
 
 
-def _run(argv, data=None):
+def _run(argv, data=None, *, env=None):
     try:
         completed = subprocess.run(
             argv,
@@ -56,6 +59,7 @@ def _run(argv, data=None):
             text=True,
             timeout=40,
             check=True,
+            env=env,
         )
         return json.loads(completed.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -63,8 +67,28 @@ def _run(argv, data=None):
         raise RuntimeError("Paseo command failed or returned an uncertain result") from None
 
 
+def _caller_id(requested, inherited, *, required=False):
+    if inherited:
+        if not UUID_RE.fullmatch(inherited):
+            raise ValueError("invalid PASEO_AGENT_ID")
+        if requested is not None and requested != inherited:
+            raise ValueError("callerAgentId mismatch")
+        return inherited
+    if requested is None and not required:
+        return None
+    if not isinstance(requested, str) or not UUID_RE.fullmatch(requested):
+        raise ValueError("invalid callerAgentId")
+    return requested
+
+
 def _cli(*args):
-    return _run(["paseo", *args, "--json"])
+    argv = ["paseo", *args, "--json"]
+    caller = _SEND_CALLER.get()
+    if args[:1] == ("send",) and caller is not None:
+        env = dict(os.environ)
+        env["PASEO_AGENT_ID"] = _caller_id(caller, env.get("PASEO_AGENT_ID"), required=True)
+        return _run(argv, env=env)
+    return _run(argv)
 
 
 def _client(status, request=None, *, client_id_prefix="paseo-flow-"):
@@ -287,16 +311,7 @@ def _call(name, *, config=None, **args):
     if name == "create_agent":
         if "initialPrompt" in args:
             raise ValueError("create must not deliver a task")
-        env_caller = os.getenv("PASEO_AGENT_ID")
-        caller = args.get("callerAgentId")
-        if env_caller:
-            if not isinstance(env_caller, str) or not UUID_RE.fullmatch(env_caller):
-                raise ValueError("invalid PASEO_AGENT_ID")
-            if caller is not None and caller != env_caller:
-                raise ValueError("callerAgentId mismatch")
-            caller = env_caller
-        elif not isinstance(caller, str) or not UUID_RE.fullmatch(caller):
-            raise ValueError("invalid callerAgentId")
+        caller = _caller_id(args.get("callerAgentId"), os.getenv("PASEO_AGENT_ID"), required=True)
         workspace = args["workspaceId"]
         cwd = _workspace_cwd(workspace, cli_fn=run_cli)
         provider, model = args["provider"].split("/", 1)
@@ -321,18 +336,23 @@ def _call(name, *, config=None, **args):
 
 def _send(args, *, cli_fn=None):
     run_cli = cli_fn or _cli
+    caller = _caller_id(args.get("callerAgentId"), os.getenv("PASEO_AGENT_ID"))
     with tempfile.NamedTemporaryFile("w", encoding="utf8") as f:
         f.write(args["prompt"])
         f.flush()
-        result = run_cli(
-            "send",
-            args["agentId"],
-            "--prompt-file",
-            f.name,
-            "--behavior",
-            args.get("activeTurnBehavior", DEFAULT_ACTIVE_TURN_BEHAVIOR),
-            "--no-wait",
-        )
+        token = _SEND_CALLER.set(caller)
+        try:
+            result = run_cli(
+                "send",
+                args["agentId"],
+                "--prompt-file",
+                f.name,
+                "--behavior",
+                args.get("activeTurnBehavior", DEFAULT_ACTIVE_TURN_BEHAVIOR),
+                "--no-wait",
+            )
+        finally:
+            _SEND_CALLER.reset(token)
         if (
             not isinstance(result, dict)
             or result.get("agentId") != args["agentId"]

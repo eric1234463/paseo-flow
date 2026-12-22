@@ -1482,6 +1482,7 @@ class Router:
                 sent = self.call(
                     "send_agent_prompt",
                     agentId=choice["agent"],
+                    callerAgentId=caller,
                     prompt=brief,
                     activeTurnBehavior=behavior,
                 )
