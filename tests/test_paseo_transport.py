@@ -92,6 +92,60 @@ class Transport(unittest.TestCase):
                     t.call("send_agent_prompt", agentId="id", prompt="hello")
                 cli.assert_called_once()
 
+    def test_session_caller_reaches_send_subprocess_through_positional_cli_wrapper(self):
+        def cli_wrapper(*args):
+            self.assertNotIn("PASEO_AGENT_ID", os.environ)
+            return t._cli(*args)
+
+        config = t.TransportConfig(cli_fn=cli_wrapper)
+        with patch.dict(os.environ, {"EXAMPLE_ENV": "preserve"}, clear=True), \
+             patch.object(t.subprocess, "run") as run:
+            run.return_value.stdout = '{"agentId":"id","status":"queued"}'
+            result = t.call(
+                "send_agent_prompt", config=config, agentId="id", prompt="hello",
+                callerAgentId=CALLER_A, activeTurnBehavior="queue",
+            )
+            self.assertEqual(result["deliveryStatus"], "queued")
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[argv.index("--behavior") + 1], "queue")
+            self.assertEqual(run.call_args.kwargs["env"], {
+                "EXAMPLE_ENV": "preserve", "PASEO_AGENT_ID": CALLER_A,
+            })
+            self.assertNotIn("PASEO_AGENT_ID", os.environ)
+            t._cli("send", "id", "--no-wait")
+            self.assertIsNone(run.call_args.kwargs.get("env"))
+
+    def test_send_keeps_inherited_caller_identity(self):
+        with patch.dict(os.environ, {"PASEO_AGENT_ID": CALLER_A}, clear=True), \
+             patch.object(t.subprocess, "run") as run:
+            run.return_value.stdout = '{"agentId":"id","status":"sent"}'
+            t.call("send_agent_prompt", agentId="id", prompt="hello", callerAgentId=CALLER_A)
+            self.assertEqual(run.call_args.kwargs["env"]["PASEO_AGENT_ID"], CALLER_A)
+            self.assertEqual(os.environ["PASEO_AGENT_ID"], CALLER_A)
+
+    def test_send_rejects_conflicting_or_invalid_caller_before_cli(self):
+        for inherited, caller in ((CALLER_A, CALLER_B), ("not-an-id", CALLER_A), ("", "not-an-id")):
+            with self.subTest(inherited=inherited, caller=caller), \
+                 patch.dict(os.environ, {"PASEO_AGENT_ID": inherited}, clear=True), \
+                 patch.object(t, "_cli") as cli:
+                with self.assertRaises(RuntimeError):
+                    t.call("send_agent_prompt", agentId="id", prompt="hello", callerAgentId=caller)
+                cli.assert_not_called()
+                self.assertEqual(os.environ["PASEO_AGENT_ID"], inherited)
+
+    def test_failed_wrapped_send_does_not_leak_session_caller(self):
+        def cli_wrapper(*args):
+            raise RuntimeError("test send failure")
+
+        config = t.TransportConfig(cli_fn=cli_wrapper)
+        with patch.dict(os.environ, {}, clear=True), patch.object(t.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "test send failure"):
+                t.call("send_agent_prompt", config=config, agentId="id", prompt="hello", callerAgentId=CALLER_A)
+            self.assertNotIn("PASEO_AGENT_ID", os.environ)
+            run.return_value.stdout = '{}'
+            t._cli("send", "id", "--no-wait")
+            self.assertIsNone(run.call_args.kwargs.get("env"))
+
     def test_missing_or_stale_usage_and_invalid_bindings(self):
         (self.config_dir / "usage-sources.json").write_text(
             '{"p/a":["source"],"p/b":"unmetered"}', encoding="utf-8"
