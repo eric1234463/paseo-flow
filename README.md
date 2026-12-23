@@ -264,6 +264,65 @@ launchers get the same commands through `router.add_commands` and
 `router.entry`. Use the same private routing journal and policy as the two
 original dispatches.
 
+While a pair is active, root dispatches (including `--prepare-notify` previews
+and `--behavior queue`) targeting either participant binding (the implementer
+task or the reviewer task and frame) are blocked before replacing the receipt,
+using the locked routing journals across default home aliases. Exact idempotent
+replays of an already-acknowledged dispatch, unrelated tasks, separate review
+frames, recovery, cancellation and `--confirmed-not-sent` reconciliation remain
+available. Formal follow-up dispatches such as `--delta` resume after
+completion, escalation or revocation.
+
+### Batched review protocol (`review-batch-v1`)
+
+A pair can opt into batched review on its first independent `finding` by
+omitting `--issue` and piping a UTF-8 body whose exact first line is
+`review-batch-v1`, followed by a strict JSON object:
+
+```sh
+paseo-flow collab send --workspace "$WORKSPACE" --pair "$PAIR_ID" \
+  --kind finding --request-id batch-finding-1 --prompt-file - <<'EOF'
+review-batch-v1
+{"snapshot":"0123456789abcdef0123456789abcdef01234567","items":[{"id":"R1","text":"Validate missing field"},{"id":"G1","text":"Handle empty input"}]}
+EOF
+```
+
+- Supported batch kinds (always without `--issue`): `finding` (reviewer to
+  implementer), `evidence` (implementer to reviewer) and `complete` (reviewer
+  to Main). `resolved` is not used in batch mode. Ordinary `escalate` remains
+  available with an optional known `--issue` ID or pair-wide without `--issue`.
+- Validation is strict: exact `review-batch-v1` first line, UTF-8 JSON object
+  within 65536 bytes, up to 64 items total, nonempty `text` up to 4000
+  characters without NUL bytes, short token IDs, 40- or 64-character lowercase
+  hex `snapshot`, no duplicate JSON keys, no `NaN`/`Infinity`, no duplicate or
+  overlapping IDs, no empty lists and no missing or unknown fields.
+- Mode is fixed on the first finding: batch pairs reject single-issue messages
+  and plain `complete`, and legacy pairs reject `review-batch-v1` payloads.
+- Flow:
+  1. Initial `finding`: reviewer sends all defects with snapshot `S0`. Each ID
+     starts at `awaiting-evidence`, round 1.
+  2. `evidence`: implementer fixes all pending IDs together and sends one
+     message with a new snapshot (`S1`, distinct from prior finding snapshots)
+     and the exact pending ID set.
+  3. `complete`: reviewer rechecks the entire integrated tree at `S1` and sends
+     explicit resolution text for every tracked ID (including previously
+     resolved IDs) on the exact reviewed evidence snapshot. Zero `resolved`
+     wakes are sent to the implementer.
+  4. Round-2 correction `finding`: reviewer sends only still-failing IDs in
+     `items` on the exact reviewed evidence snapshot and accounts for all other
+     previously pending IDs in optional `"resolved":[{"id":"...","text":"..."}]`.
+     The union of `items` and `resolved` must exactly equal previous pending
+     IDs. Resolved IDs close at round 1 without waking the implementer; failing
+     IDs advance to round 2.
+  5. Round cap and scope changes: a second unsuccessful fix round on any issue
+     escalates the batch to Main. Do not reset IDs or quietly drop newly
+     discovered defects; mismatched ID sets are rejected and should use
+     `escalate`.
+- Explicit status adds `mode` and `batch` metadata (phase, snapshots and pending
+  IDs) plus per-event `mode`, `snapshot`, `issues` and optional
+  `resolvedIssues` ID lists. Raw item text and fingerprints are never stored in
+  the journal or returned by status.
+
 ## Adapter-scoped read lookups
 
 The default CLI keeps its existing roles and collaboration commands. A policy

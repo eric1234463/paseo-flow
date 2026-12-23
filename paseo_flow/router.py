@@ -2028,6 +2028,16 @@ class Router:
         previous = receipts.get(request) or receipts.get(attempt)
         if previous:
             return {**{k: v for k, v in previous.items() if k != "turnGrant"}, "action": "already-sent"}
+        if expected_delegated is None and collab.active_pair_for_task(
+            (self.state,) if alternate_state is None else (self.state, alternate_state),
+            args.workspace,
+            caller,
+            task_key,
+            args.frame,
+        ):
+            raise Blocked(
+                "task has an active collaboration; wait for completion or close it before dispatching"
+            )
 
         warm_names = set(names)
         if explicit is None and not args.quota_failed and not is_resident:
@@ -2652,6 +2662,7 @@ def entry(args, cache, private_directory, *, policy=None, load_json_fn=None,
                     if len(owners) > 1:
                         raise Blocked("task receipts conflict across default Paseo home journals")
                     stem = owners[0] if owners else stem
+                alternate_state = states[other if stem == current else current]
             path = directory / f"{stem}.json"
             state = states[stem]
             if collaboration and args.collab_action != "close":
