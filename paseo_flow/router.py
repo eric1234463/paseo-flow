@@ -1169,6 +1169,10 @@ class Router:
         rec_ws = record["workspace"]
         if rec_ws != workspace:
             raise Blocked("delegating caller cannot cross workspaces")
+        if caller_row.get("workspaceId") != rec_ws or (
+            caller_snap.get("workspaceId") is not None and caller_snap.get("workspaceId") != rec_ws
+        ):
+            raise Blocked("delegating caller cannot cross workspaces")
         root = record["root"]
         root_ws = record.get("rootWorkspace", rec_ws)
         parent_task = record["task"]
@@ -1270,6 +1274,11 @@ class Router:
         if is_managed:
             if not allow_delegation:
                 raise Blocked("a dispatch-managed leaf cannot delegate")
+            if workspace is not None and (
+                agent.get("workspaceId") != workspace
+                or (snap.get("workspaceId") is not None and snap.get("workspaceId") != workspace)
+            ):
+                raise Blocked(f"{source} agent unavailable in requested workspace")
             self._delegated = self._verify_delegating_caller(
                 candidate, workspace, task, all_agents, agent, snap, managed
             )

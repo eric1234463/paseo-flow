@@ -2707,7 +2707,7 @@ class CrossWorkspaceImplementerTests(unittest.TestCase):
                 )
             for bad_ws in ("parent-ws", "target-b"):
                 with self.subTest(bad_ws=bad_ws), self.assertRaisesRegex(
-                    router.Blocked, "delegating caller cannot cross workspaces"
+                    router.Blocked, "unavailable in requested workspace"
                 ):
                     self.run_cmd(
                         "dispatch",
@@ -2731,7 +2731,7 @@ class CrossWorkspaceImplementerTests(unittest.TestCase):
                     )
 
             # Level-2 small-implementer cannot dispatch across workspaces or at depth 3.
-            with self.assertRaisesRegex(router.Blocked, "leaf cannot delegate"):
+            with self.assertRaisesRegex(router.Blocked, "unavailable in requested workspace"):
                 self.run_cmd(
                     "dispatch",
                     "small-implementer",
@@ -2759,6 +2759,54 @@ class CrossWorkspaceImplementerTests(unittest.TestCase):
             self.assertEqual((reuse_preview["action"], reuse_preview["agent"]), ("reuse", impl))
             self.assertIn(router.LEAF, reuse_preview["turnGuard"])
             self.paseo.agents[self.parent]["workspaceId"] = "parent-ws"
+        self.paseo.create_override = None
+
+    def test_moved_first_level_implementer_cannot_dispatch_helpers_into_old_workspace(self):
+        self.paseo.create_override = self._uuid_create
+        with patch.dict(os.environ, {}, clear=True):
+            impl_out = self.run_cmd("dispatch", "implementer", session=self.parent, task="IMPL-MOVED")
+            impl = impl_out["agent"]
+            prefix = router.subtask_prefix("target-a", "IMPL-MOVED", impl)
+            creates_before = len(self.paseo.steps("create_agent"))
+
+            # Move the managed first-level implementer from target-a to target-b while keeping labels/parent.
+            self.paseo.agents[impl]["workspaceId"] = "target-b"
+            for role in ("small-implementer", "reader"):
+                with self.subTest(mode="moved-row", role=role), self.assertRaisesRegex(
+                    router.Blocked, "unavailable in requested workspace"
+                ):
+                    self.run_cmd(
+                        "dispatch", role, session=impl, workspace="target-a", task=f"{prefix}h1"
+                    )
+            with self.assertRaisesRegex(router.Blocked, "delegating caller cannot cross workspaces"):
+                self.run_cmd(
+                    "dispatch", "small-implementer", session=impl, workspace="target-b", task=f"{prefix}h2"
+                )
+            self.paseo.agents[impl]["workspaceId"] = "target-a"
+
+            # Snapshot-only move (list_agents still reports target-a, get_agent_status reports target-b).
+            self.paseo.status_overrides[impl] = dict(
+                status="idle",
+                snapshot=dict(
+                    id=impl,
+                    provider="antigravity",
+                    model="gemini-example-impl",
+                    parentAgentId=self.parent,
+                    workspaceId="target-b",
+                    archived=False,
+                ),
+            )
+            try:
+                for role in ("small-implementer", "reader"):
+                    with self.subTest(mode="moved-snap", role=role), self.assertRaisesRegex(
+                        router.Blocked, "unavailable in requested workspace"
+                    ):
+                        self.run_cmd(
+                            "dispatch", role, session=impl, workspace="target-a", task=f"{prefix}h3"
+                        )
+            finally:
+                self.paseo.status_overrides.pop(impl, None)
+            self.assertEqual(len(self.paseo.steps("create_agent")), creates_before)
         self.paseo.create_override = None
 
     def test_cross_workspace_rejects_non_root_and_invalid_targets_for_implementers(self):
