@@ -762,6 +762,7 @@ class Router:
         self.now = time.time() if now is None else now
         self.current_time = time.time if now is None else lambda: self.now
         self._delegated = None
+        self._caller_workspace = None
         self._require_delegated = require_delegated
         self.policy = policy or DEFAULT_POLICY
         self.doctor_alternates = doctor_alternates
@@ -971,9 +972,11 @@ class Router:
         return pick(workspace, "target workspace unavailable")
 
     def _allow_cross_workspace(self, args):
-        return (
-            getattr(args, "command", None) in {"dispatch", "recover"}
-            and getattr(args, "role", None) in self.policy.reviewer_roles
+        p = self.policy
+        role = getattr(args, "role", None)
+        return getattr(args, "command", None) in {"dispatch", "recover"} and (
+            role in p.reviewer_roles
+            or (role in p.routes and (role in p.delegating_implementers or role == "small-implementer"))
         )
 
     def _managed_ids(self):
@@ -1047,6 +1050,9 @@ class Router:
             raise Blocked("a dispatch-managed leaf cannot delegate")
         if not isinstance(rec_ws, str) or not rec_ws.strip():
             raise Blocked("delegating caller cannot cross workspaces")
+        rec_root_ws = record.get("rootWorkspace", rec_ws)
+        if not isinstance(rec_root_ws, str) or not rec_root_ws.strip():
+            raise Blocked("delegating caller record mismatch")
         if not isinstance(root, str) or not UUID_RE.fullmatch(root) or root == agent_id:
             raise Blocked("delegating caller root could not be verified")
         if not isinstance(parent_task, str) or not parent_task.strip():
@@ -1077,6 +1083,7 @@ class Router:
             if (
                 role != expected["role"]
                 or rec_ws != expected["workspace"]
+                or rec_root_ws != expected.get("rootWorkspace", expected["workspace"])
                 or root != expected["root"]
                 or parent_task != expected["task"]
                 or task_key != expected["taskKey"]
@@ -1134,6 +1141,7 @@ class Router:
             "agent": agent_id,
             "role": role,
             "workspace": rec_ws,
+            **({"rootWorkspace": rec_root_ws} if "rootWorkspace" in record else {}),
             "root": root,
             "task": parent_task,
             "taskKey": task_key,
@@ -1162,6 +1170,7 @@ class Router:
         if rec_ws != workspace:
             raise Blocked("delegating caller cannot cross workspaces")
         root = record["root"]
+        root_ws = record.get("rootWorkspace", rec_ws)
         parent_task = record["task"]
         if caller_snap.get("parentAgentId") != root:
             raise Blocked("delegating caller parent mismatch")
@@ -1174,7 +1183,7 @@ class Router:
                 else "root coordinator unavailable"
             )
         root_row = root_matches[0]
-        if root_row.get("workspaceId") != rec_ws:
+        if root_row.get("workspaceId") != root_ws:
             raise Blocked("root coordinator unavailable in requested workspace")
         root_status = str(root_row.get("status") or "").lower()
         if root_row.get("archivedAt") or root_row.get("archived") is True or root_status not in LIVE:
@@ -1198,10 +1207,12 @@ class Router:
             or root_snap_status not in LIVE
         ):
             raise Blocked("root coordinator is not live")
-        if root_snap.get("workspaceId") is not None and root_snap.get("workspaceId") != rec_ws:
+        if root_snap.get("workspaceId") is not None and root_snap.get("workspaceId") != root_ws:
             raise Blocked("root coordinator workspace mismatch")
         if root_snap.get("parentAgentId") is not None:
             raise Blocked("root coordinator must not have a parent agent")
+        if root_ws != rec_ws:
+            self.verify_workspace(rec_ws, root_ws, "root coordinator")
 
         prefix = subtask_prefix(rec_ws, parent_task, caller)
         if not valid_subtask(task, prefix):
@@ -1274,6 +1285,7 @@ class Router:
             self._delegated = None
         if cross:
             self.verify_workspace(workspace, parent_ws, source)
+        self._caller_workspace = parent_ws
         agents = (
             [item for item in all_agents if item.get("workspaceId") == workspace]
             if workspace is not None
@@ -1311,6 +1323,7 @@ class Router:
         if args.command == "dispatch":
             raise Blocked("dispatch requires PASEO_AGENT_ID or an exact Paseo agent UUID --session")
         self._delegated = None
+        self._caller_workspace = None
         return None, None
 
     def warm(self, args, scope, names, caller=None, agents=None, excluded=()):
@@ -1363,6 +1376,7 @@ class Router:
         p = self.policy
         resident_cfg = p.resident
         self._delegated = None
+        self._caller_workspace = None
         if dispatch_prompt is not None and (
             not self._require_delegated or args.command != "dispatch"
             or args.role not in p.turn_bound_roles or not args.await_notify or delegated_origin is None
@@ -1627,6 +1641,13 @@ class Router:
 
         share_resident_rules = is_resident and args.role not in p.delegating_implementers
 
+        def root_workspace_meta(workspace):
+            return (
+                {"rootWorkspace": self._caller_workspace}
+                if self._caller_workspace is not None and self._caller_workspace != workspace
+                else {}
+            )
+
         def launch_proof(choice, static, creation_attempt):
             version = "resident-launch-rules-v3" if share_resident_rules else "launch-rules-v3"
             role = role_scope if share_resident_rules else args.role
@@ -1684,6 +1705,7 @@ class Router:
                         session=session,
                         scope=scope,
                         profile=choice["profile"],
+                        **root_workspace_meta(args.workspace),
                     )
                     delegable = row is not None and self._matches_delegating_record(
                         choice["agent"], expected_deleg, row
@@ -1703,6 +1725,7 @@ class Router:
                 "session": session,
                 "depth": 2 if expected_delegated is not None else 1,
                 "labels": dict(labels),
+                **(root_workspace_meta(args.workspace) if expected_delegated is None else {}),
             }
             proof = None
             if creating:
@@ -2116,6 +2139,7 @@ class Router:
                         session=session,
                         scope=scope,
                         profile=choice["profile"],
+                        **root_workspace_meta(args.workspace),
                     )
                     delegable = self._matches_delegating_record(
                         choice["agent"], expected_deleg, resident
@@ -2271,6 +2295,8 @@ class Router:
             and existing.get("agent") == expected["agent"]
             and (old_role == new_role or resident_alias)
             and existing.get("workspace") == expected["workspace"]
+            and existing.get("rootWorkspace", existing.get("workspace"))
+            == expected.get("rootWorkspace", expected.get("workspace"))
             and existing.get("root") == expected["root"]
             and existing.get("task") == expected["task"]
             and existing.get("taskKey") == expected["taskKey"]

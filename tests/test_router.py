@@ -1,4 +1,4 @@
-"""Routing policy and cross-workspace reviewer tests using in-memory fakes."""
+"""Routing policy and cross-workspace tests using in-memory fakes."""
 
 import contextlib
 from dataclasses import replace
@@ -2004,7 +2004,9 @@ class CrossWorkspaceReviewerTests(unittest.TestCase):
 
     def test_non_reviewers_and_workspace_ops_cannot_cross_workspaces(self):
         with patch.dict(os.environ, {}, clear=True):
-            for role in sorted(set(router.DEFAULT_ROUTES) - set(router.REVIEWER_ROLES)):
+            for role in sorted(
+                set(router.DEFAULT_ROUTES) - set(router.REVIEWER_ROLES) - router.IMPLEMENTER_ROLES
+            ):
                 with self.subTest(role=role):
                     with self.assertRaisesRegex(router.Blocked, "unavailable in requested workspace"):
                         self.run_cmd(
@@ -2424,6 +2426,411 @@ class CrossWorkspaceReviewerTests(unittest.TestCase):
                 self.paseo.steps("create_agent")[-1]["labels"][router.REQUEST],
                 first_key,
             )
+
+
+class CrossWorkspaceImplementerTests(unittest.TestCase):
+    def setUp(self):
+        RoutingTests.setUp(self)
+        self.paseo = CrossPaseo()
+        self.paseo.add("Reader", "pi", "vendor/reader-a")
+        self.paseo.add("Advisor", "codex", "model-review-a")
+        self.paseo.add("Implementer", "antigravity", "gemini-example-impl", modeId="full-access")
+        self.paseo.add("Fallback Implementer", "pi", "vendor/impl-b", modeId="full-access")
+        self.paseo.add("Fast Implementer", "antigravity", "gemini-example-fast", modeId="full-access")
+        self.paseo.add(
+            "Complex Implementer", "antigravity", "gemini-example-complex", modeId="full-access"
+        )
+        self.paseo.add("Small Implementer", "pi", "vendor/small-1", modeId="full-access")
+        self.paseo.add("Reviewer", "codex", "model-review-a", modeId="auto-review")
+        for role in ("advisor", "plan-check-agent", "implementation-agent"):
+            (self.root / f"{role}.md").write_text(
+                f"---\nmodel: ignored\n---\nBody for {role}\n", encoding="utf-8"
+            )
+        self.parent = "20000000-0000-4000-8000-000000000001"
+        self.other_parent = "20000000-0000-4000-8000-000000000002"
+        self.paseo.agents[self.parent] = dict(
+            agentId=self.parent,
+            workspaceId="parent-ws",
+            status="idle",
+            labels={},
+            provider="antigravity",
+            model="gemini-example-impl",
+        )
+        self.paseo.agents[self.other_parent] = dict(
+            agentId=self.other_parent,
+            workspaceId="parent-b",
+            status="idle",
+            labels={},
+            provider="antigravity",
+            model="gemini-example-impl",
+        )
+        self.paseo.workspaces = [
+            dict(workspaceId="parent-ws", cwd="/parent", background=False),
+            dict(workspaceId="parent-b", cwd="/parent-b", background=False),
+            dict(workspaceId="target-a", cwd="/target-a", background=False),
+            dict(workspaceId="target-b", cwd="/target-b", background=False),
+        ]
+        self._next_uuid = 10
+
+    def _uuid_create(self, aid, args):
+        new_id = f"20000000-0000-4000-8000-{self._next_uuid:012d}"
+        self._next_uuid += 1
+        row = self.paseo.agents.pop(aid)
+        row["agentId"] = new_id
+        self.paseo.agents[new_id] = row
+        return {
+            "agentId": new_id,
+            "workspaceId": args["workspaceId"],
+            "parentAgentId": args.get("callerAgentId"),
+        }
+
+    def run_cmd(
+        self,
+        command,
+        role,
+        *extra,
+        session=None,
+        workspace="target-a",
+        task="IMPL-1",
+        prompt_file=None,
+        policy=None,
+    ):
+        argv = [command, role, "--workspace", workspace, "--task", task]
+        if session is not None:
+            argv += ["--session", session]
+        if command != "select-profile":
+            argv += ["--prompt-file", str(prompt_file or self.prompt)]
+        if policy is None:
+            p = cli.parser()
+        else:
+            p = cli.Parser(prog="paseo-flow", allow_abbrev=False)
+            commands = p.add_subparsers(dest="command", required=True)
+            router.add_commands(commands, policy=policy)
+        args = p.parse_args([*argv, *extra])
+        return router.Router(self.paseo, self.state, lambda: None, self.now, policy=policy).run(args)
+
+    def test_cross_workspace_dispatch_prepare_notify_await_notify_recover_and_reuse_all_roles(self):
+        cases = (
+            ("implementer", "Implementer", True, True),
+            ("implementation-agent", "Implementer", True, False),
+            ("fast-implementer", "Fast Implementer", True, True),
+            ("complex-implementer", "Complex Implementer", True, False),
+            ("small-implementer", "Small Implementer", False, True),
+        )
+        for role, expected_profile, is_delegating, use_env in cases:
+            with self.subTest(role=role, use_env=use_env):
+                self.paseo.subscribed = False
+                self.paseo.create_override = self._uuid_create
+                task = f"TASK-{role}"
+                env = {"PASEO_AGENT_ID": self.parent} if use_env else {}
+                session = "alias" if use_env else self.parent
+                self.prompt.write_text(f"Initial brief for {role}", encoding="utf-8")
+                with patch.dict(os.environ, env, clear=True):
+                    dry = self.run_cmd("dispatch", role, "--dry-run", session=session, task=task)
+                    self.assertEqual(dry["action"], "create")
+                    self.assertEqual(dry["profile"], expected_profile)
+                    self.assertTrue(dry["dry_run"])
+
+                    prepared = self.run_cmd("dispatch", role, "--prepare-notify", session=session, task=task)
+                    self.assertEqual(prepared["action"], "create")
+                    self.assertEqual(prepared["handoff"], {"next": "--await-notify"})
+                    if is_delegating:
+                        self.assertIn("- Workspace (same workspace only): target-a", prepared["turnGuard"])
+                        self.assertNotIn("parent-ws", prepared["turnGuard"])
+                    else:
+                        self.assertIn(router.LEAF, prepared["turnGuard"])
+
+                    pending = self.run_cmd("dispatch", role, "--await-notify", session=session, task=task)
+                    self.assertEqual(pending["action"], "subscribe")
+                    self.assertFalse(pending["sent"])
+                    child = pending["agent"]
+                    self.assertEqual(self.paseo.agents[child]["workspaceId"], "target-a")
+                    self.assertEqual(self.paseo.agents[child]["parentAgentId"], self.parent)
+
+                    self.paseo.subscribed = True
+                    created = self.run_cmd("recover", role, session=session, task=task)
+                    self.assertEqual((created["action"], created["agent"]), ("create", child))
+                    rec = self.state["dispatchRecords"][child]
+                    self.assertEqual(rec["workspace"], "target-a")
+                    self.assertEqual(rec["rootWorkspace"], "parent-ws")
+                    self.assertEqual(rec["root"], self.parent)
+                    self.assertEqual(rec["depth"], 1)
+
+                    send_prompt = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+                    if is_delegating:
+                        prefix = router.subtask_prefix("target-a", task, child)
+                        self.assertIn("- Workspace (same workspace only): target-a", send_prompt)
+                        self.assertIn(prefix, send_prompt)
+                        self.assertNotIn("parent-ws", send_prompt)
+                    else:
+                        self.assertNotIn("Bounded two-level delegation authorized", send_prompt)
+
+                    self.paseo.subscribed = False
+                    self.prompt.write_text(f"Follow-up brief for {role}", encoding="utf-8")
+                    sub_reuse = self.run_cmd("dispatch", role, "--await-notify", session=session, task=task)
+                    self.assertEqual((sub_reuse["action"], sub_reuse["agent"]), ("subscribe", child))
+
+                    self.paseo.subscribed = True
+                    reused = self.run_cmd("recover", role, session=session, task=task)
+                    self.assertEqual((reused["action"], reused["agent"]), ("reuse", child))
+                    self.paseo.create_override = None
+
+    def test_cross_workspace_implementer_recovery_revalidates_and_cancels(self):
+        self.paseo.create_override = self._uuid_create
+        with patch.dict(os.environ, {}, clear=True):
+            pending = self.run_cmd(
+                "dispatch", "implementer", "--await-notify", session=self.parent, task="IMPL-REV"
+            )
+            self.assertEqual(pending["action"], "subscribe")
+            child = pending["agent"]
+            self.paseo.subscribed = True
+
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", "implementer", session=self.other_parent, task="IMPL-REV")
+            with self.assertRaises(router.Blocked):
+                self.run_cmd(
+                    "recover", "implementer", session=self.parent, workspace="target-b", task="IMPL-REV"
+                )
+
+            self.paseo.agents[self.parent]["status"] = "closed"
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", "implementer", session=self.parent, task="IMPL-REV")
+            self.paseo.agents[self.parent]["status"] = "idle"
+
+            self.paseo.workspaces[2]["background"] = True
+            with self.assertRaisesRegex(router.Blocked, "target workspace unavailable"):
+                self.run_cmd("recover", "implementer", session=self.parent, task="IMPL-REV")
+            self.paseo.workspaces[2]["background"] = False
+
+            self.paseo.agents[child]["workspaceId"] = "target-b"
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", "implementer", session=self.parent, task="IMPL-REV")
+            self.paseo.agents[child]["workspaceId"] = "target-a"
+
+            self.paseo.agents[child]["parentAgentId"] = self.other_parent
+            with self.assertRaises(router.Blocked):
+                self.run_cmd("recover", "implementer", session=self.parent, task="IMPL-REV")
+            self.paseo.agents[child]["parentAgentId"] = self.parent
+
+            self.paseo.agents[child]["model"] = "drifted-model"
+            with self.assertRaisesRegex(router.Blocked, "model mismatch"):
+                self.run_cmd("recover", "implementer", session=self.parent, task="IMPL-REV")
+            self.paseo.agents[child]["model"] = "gemini-example-impl"
+
+            self.paseo.agents[child]["provider"] = "wrong-provider"
+            with self.assertRaisesRegex(router.Blocked, "provider mismatch"):
+                self.run_cmd("recover", "implementer", session=self.parent, task="IMPL-REV")
+            self.paseo.agents[child]["provider"] = "antigravity"
+
+            routes_path = self.root / "routes.json"
+            routes_path.write_text('{"implementer":["Fallback Implementer"]}', encoding="utf-8")
+            with self.assertRaisesRegex(router.Blocked, "no longer eligible"):
+                self.run_cmd("recover", "implementer", session=self.parent, task="IMPL-REV")
+            routes_path.unlink()
+
+            cancelled = self.run_cmd(
+                "recover", "implementer", "--cancel-subscription", child, session=self.parent, task="IMPL-REV"
+            )
+            self.assertEqual(cancelled, {"action": "cancelled", "agent": child, "sent": False})
+            self.assertEqual(self.paseo.steps("send_agent_prompt"), [])
+
+            # Create recovery and confirmed-not-sent send recovery.
+            self.paseo.timeout = "create_agent"
+            with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+                self.run_cmd(
+                    "dispatch", "implementer", "--await-notify", session=self.parent, task="IMPL-CR"
+                )
+            self.paseo.timeout = None
+            labels = self.paseo.steps("create_agent")[-1]["labels"]
+            empty_id = "20000000-0000-4000-8000-000000000077"
+            self.paseo.agents[empty_id] = dict(
+                agentId=empty_id,
+                workspaceId="target-a",
+                parentAgentId=self.parent,
+                labels=labels,
+                provider="antigravity",
+                model="gemini-example-impl",
+                status="idle",
+                waitingOn=0,
+                lastUserMessageAt=None,
+            )
+            recovered = self.run_cmd("recover", "implementer", session=self.parent, task="IMPL-CR")
+            self.assertEqual((recovered["action"], recovered["agent"]), ("create", empty_id))
+
+            self.paseo.timeout = "send_agent_prompt"
+            with self.assertRaisesRegex(router.Blocked, "outcome uncertain"):
+                self.run_cmd("dispatch", "implementer", session=self.parent, task="IMPL-SEND")
+            self.paseo.timeout = None
+            send_child = self.paseo.steps("send_agent_prompt")[-1]["agentId"]
+            self.paseo.agents[send_child]["model"] = "mutated"
+            with self.assertRaisesRegex(router.Blocked, "model mismatch"):
+                self.run_cmd(
+                    "dispatch", "implementer", "--confirmed-not-sent", session=self.parent, task="IMPL-SEND"
+                )
+            self.paseo.agents[send_child]["model"] = "gemini-example-impl"
+            retried = self.run_cmd(
+                "dispatch", "implementer", "--confirmed-not-sent", session=self.parent, task="IMPL-SEND"
+            )
+            self.assertEqual((retried["action"], retried["agent"]), ("create", send_child))
+        self.paseo.create_override = None
+
+    def test_cross_workspace_implementer_helpers_bound_to_target_workspace(self):
+        self.paseo.create_override = self._uuid_create
+        self.paseo.workspaces[0]["background"] = True
+        with patch.dict(os.environ, {}, clear=True):
+            impl_out = self.run_cmd("dispatch", "implementer", session=self.parent, task="IMPL-2L")
+            impl = impl_out["agent"]
+            prefix = router.subtask_prefix("target-a", "IMPL-2L", impl)
+            send_prompt = self.paseo.steps("send_agent_prompt")[-1]["prompt"]
+            self.assertIn(prefix, send_prompt)
+            self.assertIn("- Workspace (same workspace only): target-a", send_prompt)
+            self.assertNotIn("parent-ws", send_prompt)
+
+            # Helpers in the implementer's own target workspace succeed even with a background root workspace.
+            reader = self.run_cmd(
+                "dispatch", "reader", session=impl, workspace="target-a", task=f"{prefix}docs"
+            )
+            self.assertEqual(self.paseo.agents[reader["agent"]]["workspaceId"], "target-a")
+            self.assertEqual(self.paseo.agents[reader["agent"]]["parentAgentId"], impl)
+            self.assertEqual(self.state["dispatchRecords"][reader["agent"]]["depth"], 2)
+
+            small = self.run_cmd(
+                "dispatch", "small-implementer", session=impl, workspace="target-a", task=f"{prefix}patch"
+            )
+            self.assertEqual(self.paseo.agents[small["agent"]]["workspaceId"], "target-a")
+            self.assertEqual(self.state["dispatchRecords"][small["agent"]]["depth"], 2)
+
+            # Cross-workspace attempts from the first-level implementer are blocked.
+            with self.assertRaisesRegex(router.Blocked, "unavailable in requested workspace"):
+                self.run_cmd(
+                    "dispatch", "reader", session=impl, workspace="parent-ws", task=f"{prefix}escape"
+                )
+            for bad_ws in ("parent-ws", "target-b"):
+                with self.subTest(bad_ws=bad_ws), self.assertRaisesRegex(
+                    router.Blocked, "delegating caller cannot cross workspaces"
+                ):
+                    self.run_cmd(
+                        "dispatch",
+                        "small-implementer",
+                        session=impl,
+                        workspace=bad_ws,
+                        task=f"{prefix}escape",
+                    )
+            for disallowed in (*sorted(router.DELEGATING_IMPLEMENTERS), *router.REVIEWER_ROLES):
+                extra = ("--frame", "f1") if disallowed in router.REVIEWS else ()
+                with self.subTest(disallowed=disallowed), self.assertRaisesRegex(
+                    router.Blocked, "leaf cannot delegate"
+                ):
+                    self.run_cmd(
+                        "dispatch",
+                        disallowed,
+                        *extra,
+                        session=impl,
+                        workspace="target-b",
+                        task=f"{prefix}bad",
+                    )
+
+            # Level-2 small-implementer cannot dispatch across workspaces or at depth 3.
+            with self.assertRaisesRegex(router.Blocked, "leaf cannot delegate"):
+                self.run_cmd(
+                    "dispatch",
+                    "small-implementer",
+                    session=small["agent"],
+                    workspace="target-b",
+                    task="DEPTH3",
+                )
+
+            # Target workspace becoming background blocks sub-delegation.
+            self.paseo.workspaces[2]["background"] = True
+            with self.assertRaisesRegex(router.Blocked, "target workspace unavailable"):
+                self.run_cmd(
+                    "dispatch", "reader", session=impl, workspace="target-a", task=f"{prefix}bg"
+                )
+            self.paseo.workspaces[2]["background"] = False
+
+            # Root moving to a different workspace blocks sub-delegation and strips delegation grant on reuse.
+            self.paseo.agents[self.parent]["workspaceId"] = "parent-b"
+            with self.assertRaisesRegex(router.Blocked, "root coordinator unavailable in requested workspace"):
+                self.run_cmd(
+                    "dispatch", "reader", session=impl, workspace="target-a", task=f"{prefix}moved"
+                )
+            self.prompt.write_text("Follow-up after root moved", encoding="utf-8")
+            reuse_preview = self.run_cmd("dispatch", "implementer", "--dry-run", session=self.parent, task="IMPL-2L")
+            self.assertEqual((reuse_preview["action"], reuse_preview["agent"]), ("reuse", impl))
+            self.assertIn(router.LEAF, reuse_preview["turnGuard"])
+            self.paseo.agents[self.parent]["workspaceId"] = "parent-ws"
+        self.paseo.create_override = None
+
+    def test_cross_workspace_rejects_non_root_and_invalid_targets_for_implementers(self):
+        child_parent = "20000000-0000-4000-8000-000000000099"
+        child_label = "20000000-0000-4000-8000-000000000098"
+        self.paseo.agents[child_parent] = dict(
+            agentId=child_parent,
+            workspaceId="parent-ws",
+            status="idle",
+            labels={},
+            parentAgentId=self.parent,
+            provider="antigravity",
+            model="gemini-example-impl",
+        )
+        self.paseo.agents[child_label] = dict(
+            agentId=child_label,
+            workspaceId="parent-ws",
+            status="idle",
+            labels={"paseo.parent-agent-id": self.parent},
+            provider="antigravity",
+            model="gemini-example-impl",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            for role in sorted(router.IMPLEMENTER_ROLES):
+                for bad_caller in (child_parent, child_label):
+                    with self.subTest(role=role, caller=bad_caller):
+                        with self.assertRaisesRegex(router.Blocked, "must not have a parent"):
+                            self.run_cmd("dispatch", role, "--dry-run", session=bad_caller, task="NONROOT")
+                for label, workspaces in (
+                    ("background", [dict(workspaceId="parent-ws", cwd="/parent"), dict(workspaceId="target-a", cwd="/a", background=True)]),
+                    ("missing", [dict(workspaceId="parent-ws", cwd="/parent")]),
+                    ("archived", [dict(workspaceId="parent-ws", cwd="/parent"), dict(workspaceId="target-a", cwd="/a", archivedAt=1)]),
+                ):
+                    with self.subTest(role=role, target=label):
+                        self.paseo.workspaces = workspaces
+                        with self.assertRaisesRegex(router.Blocked, "target workspace unavailable"):
+                            self.run_cmd("dispatch", role, "--dry-run", session=self.parent, task="BADWS")
+                self.paseo.workspaces = [
+                    dict(workspaceId="parent-ws", cwd="/parent", background=False),
+                    dict(workspaceId="target-a", cwd="/target-a", background=False),
+                ]
+        self.assertEqual(self.paseo.steps("create_agent"), [])
+
+    def test_cross_workspace_rejects_reader_advisor_and_writer_roles(self):
+        custom_policy = replace(
+            router.DEFAULT_POLICY,
+            routes={
+                **router.DEFAULT_POLICY.routes,
+                "notion-writer": ("Implementer",),
+                "wiki-writer": ("Implementer",),
+                "contract-writer": ("Implementer",),
+            },
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            for role in ("reader", "Explore", "advisor", "plan-check-agent"):
+                with self.subTest(role=role), self.assertRaisesRegex(
+                    router.Blocked, "unavailable in requested workspace"
+                ):
+                    self.run_cmd("dispatch", role, "--dry-run", session=self.parent, task="BLOCKED")
+            for role in ("notion-writer", "wiki-writer", "contract-writer"):
+                with self.subTest(role=role), self.assertRaisesRegex(
+                    router.Blocked, "unavailable in requested workspace"
+                ):
+                    self.run_cmd(
+                        "dispatch",
+                        role,
+                        "--dry-run",
+                        session=self.parent,
+                        task="BLOCKED",
+                        policy=custom_policy,
+                    )
+        self.assertEqual(self.paseo.steps("create_agent"), [])
 
 
 if __name__ == "__main__":

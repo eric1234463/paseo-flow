@@ -161,7 +161,7 @@ paseo-flow dispatch reviewer --workspace "$PASEO_WORKSPACE_ID" \
   --prompt-file changes.md --full-prompt-file full-review.md --await-notify
 ```
 
-Follow the subscription steps for each request. Supply the original requirements and review range in the full brief so a replacement reviewer can start from scratch. Preview a delta first if the review must stay with a particular agent. For a cross-workspace review, specify the target workspace on the same daemon and keep the coordinator's own identity.
+Follow the subscription steps for each request. Supply the original requirements and review range in the full brief so a replacement reviewer can start from scratch. Preview a delta first if the review must stay with a particular agent. For a cross-workspace review or implementation, specify the target workspace on the same daemon and keep the coordinator's own identity. Only a verified parentless root coordinator may dispatch or recover `reviewer`, `diff-review-agent`, `implementer`, `implementation-agent`, `fast-implementer`, `complex-implementer`, or `small-implementer` into a different active, non-background workspace. Inventory, labels, routing journal keys, quotas, subscriptions, and any first-level implementer's helper grant stay bound to the target workspace; a cross-workspace implementer may only delegate allowed helpers inside its own target workspace. Other roles (`advisor`, `plan-check-agent`, `reader`, `Explore`) and workspace operations (`select-profile`, `doctor`, `attach`, `collab`) still require the live parent in the requested workspace.
 
 ### Recovery
 
